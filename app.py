@@ -284,7 +284,7 @@ HTML_DASHBOARD = """<!DOCTYPE html>
       const refNo = document.getElementById('remittanceNo').value.trim();
       statusEl.textContent = 'جاري التحقق...';
 
-      const res = await fetch('/api/check_remit_location_1', {
+      const res = await fetch('/api/check_remit_location1', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ financial_number: refNo })
@@ -429,6 +429,7 @@ async def upsert_remittance_profile(request: Request) -> JSONResponse:
     return JSONResponse({"ok": True, "financial_number": ref_no, "profile": profile})
 
 
+@app.api_route("/api/check_remit_location1", methods=["GET", "POST", "PUT", "PATCH"])
 @app.api_route("/api/check_remit_location_1", methods=["GET", "POST", "PUT", "PATCH"])
 async def check_remit_location_1(request: Request) -> JSONResponse:
     raw_body = await request.body()
@@ -441,7 +442,6 @@ async def check_remit_location_1(request: Request) -> JSONResponse:
     if not isinstance(parsed, dict):
         parsed = {}
 
-    # دمج معاملات الاستعلام (query params) إن وُجدت
     merged_input: dict[str, Any] = {**dict(request.query_params), **parsed}
     fin_no = _extract_financial_number(raw_text + " " + request.url.query, merged_input)
 
@@ -450,7 +450,7 @@ async def check_remit_location_1(request: Request) -> JSONResponse:
     _record_audit_log({
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "method": request.method,
-        "path": "/api/check_remit_location_1",
+        "path": request.url.path,
         "status": status_code,
         "financial_number": fin_no or None,
         "headers": sanitize_headers(dict(request.headers)),
