@@ -28,7 +28,7 @@ DEFAULT_SETTINGS = {
     "lat": 15.4542,
     "lng": 45.3253,
     "location_name": "الموقع المعتمد",
-    "allowed_numbers": ["504238", "56566852"],
+    "allowed_numbers": ["504238", "5042381", "56566852"],
     "unauthorized_message": "الرقم غير مصرح",
 }
 
@@ -146,19 +146,22 @@ def _ascii_nonce_16() -> bytes:
   return bytes((b & 0x7F) or 0x01 for b in os.urandom(16))
 
 
-def _build_15_plus_pad1(payload: dict) -> bytes:
-  lat = round(float(payload["lat"]), 1)
-  lng = round(float(payload["lng"]), 1)
-  raw_json = json.dumps({"a": lat, "b": lng}, separators=(",", ":")).encode(
-      "utf-8"
-  )
-  if len(raw_json) > 15:
-    raw_json = json.dumps(
-        {"a": int(round(lat)), "b": int(round(lng))}, separators=(",", ":")
-    ).encode("utf-8")
-  # 15 بايت بالضبط + بايت 0x01 في النهاية = 16 بايت (حشو PKCS7 بطول 1)
-  body_15 = raw_json[:15].ljust(15, b" ")
-  return body_15 + b"\x01"
+def _build_coord_json_bytes(payload: dict) -> bytes:
+  lat_val = float(payload["lat"])
+  lng_val = float(payload["lng"])
+  for precision in (4, 2, 1, 0):
+    lat_fmt = int(round(lat_val)) if precision == 0 else round(lat_val, precision)
+    lng_fmt = int(round(lng_val)) if precision == 0 else round(lng_val, precision)
+    raw = json.dumps({"lat": lat_fmt, "lng": lng_fmt}, separators=(",", ":")).encode("utf-8")
+    if len(raw) <= 15:
+      return raw
+  return b'{"lat":0,"lng":0}'
+
+
+def _build_padded_block(payload: dict) -> bytes:
+  raw_json = _build_coord_json_bytes(payload)
+  padder = padding.PKCS7(128).padder()
+  return padder.update(raw_json) + padder.finalize()
 
 
 def _ctr_decrypt_16(key_bytes: bytes, nonce_16: bytes, enc_16: bytes) -> bytes:
@@ -167,34 +170,42 @@ def _ctr_decrypt_16(key_bytes: bytes, nonce_16: bytes, enc_16: bytes) -> bytes:
   return decryptor.update(enc_16) + decryptor.finalize()
 
 
+def _has_valid_pkcs7_tail(data: bytes, block_size: int = 16) -> bool:
+  if not data or len(data) % block_size != 0:
+    return False
+  pad_len = data[-1]
+  if pad_len < 1 or pad_len > block_size:
+    return False
+  return all(b == pad_len for b in data[-pad_len:])
+
+
 def encrypt_remit_data(payload: dict, financial_number: str) -> str:
   key_str = build_encryption_key(financial_number)
   key_bytes = key_str.encode("utf-8")[:32]
 
-  target_16 = _build_15_plus_pad1(payload)
+  padded_16 = _build_padded_block(payload)
   nonce_16 = _ascii_nonce_16()
   enc_16 = b""
 
-  # البحث عن nonce_16 و enc_16 بحيث يكون آخر بايت في ناتج الفك هو 0x01
-  for _ in range(10000):
+  for _ in range(15000):
     cand_nonce = _ascii_nonce_16()
     cipher = Cipher(algorithms.AES(key_bytes), modes.CTR(cand_nonce))
     encryptor = cipher.encryptor()
-    cand_enc = encryptor.update(target_16) + encryptor.finalize()
+    cand_enc = encryptor.update(padded_16) + encryptor.finalize()
     dec_check = _ctr_decrypt_16(key_bytes, cand_nonce, cand_enc)
-    if dec_check[-1] == 0x01 and all(0x01 <= b <= 0x7F for b in cand_enc):
+    if _has_valid_pkcs7_tail(dec_check) and all(0x01 <= b <= 0x7F for b in cand_enc):
       nonce_16 = cand_nonce
       enc_16 = cand_enc
       break
 
   if not enc_16:
-    for _ in range(10000):
+    for _ in range(15000):
       cand_nonce = _ascii_nonce_16()
       cipher = Cipher(algorithms.AES(key_bytes), modes.CTR(cand_nonce))
       encryptor = cipher.encryptor()
-      cand_enc = encryptor.update(target_16) + encryptor.finalize()
+      cand_enc = encryptor.update(padded_16) + encryptor.finalize()
       dec_check = _ctr_decrypt_16(key_bytes, cand_nonce, cand_enc)
-      if dec_check[-1] == 0x01:
+      if _has_valid_pkcs7_tail(dec_check):
         nonce_16 = cand_nonce
         enc_16 = cand_enc
         break
@@ -202,7 +213,7 @@ def encrypt_remit_data(payload: dict, financial_number: str) -> str:
   if not enc_16:
     cipher = Cipher(algorithms.AES(key_bytes), modes.CTR(nonce_16))
     encryptor = cipher.encryptor()
-    enc_16 = encryptor.update(target_16) + encryptor.finalize()
+    enc_16 = encryptor.update(padded_16) + encryptor.finalize()
 
   raw_32 = nonce_16 + enc_16
   return base64.b64encode(raw_32).decode("utf-8")
