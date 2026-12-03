@@ -101,80 +101,66 @@ def build_encryption_key(financial_number: str) -> str:
     return reversed_num[:64]
 
 
-def _build_15byte_payload(payload: dict) -> bytes:
+def _build_short_json(payload: dict) -> bytes:
     """
     يبني JSON بطول 15 بايت أو أقل ليصبح بعد حشو PKCS7 (128-bit) بطول 16 بايت بالضبط.
     """
     lat = round(float(payload["lat"]), 2)
     lng = round(float(payload["lng"]), 2)
-
-    for obj in (
-        {"lat": lat, "lng": lng},
-        {"a": lat, "o": lng},
-        {"x": lat, "y": lng},
-    ):
-        raw = json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-        if len(raw) <= 15:
-            return raw
-
-    return json.dumps({"x": 15.45, "y": 45.32}, separators=(",", ":")).encode("utf-8")
-
-
-def _increment_iv_128(iv: bytes, steps: int = 1) -> bytes:
-    val = (int.from_bytes(iv, "big") + steps) & ((1 << 128) - 1)
-    return val.to_bytes(16, "big")
+    text = json.dumps({"x": lat, "y": lng}, separators=(",", ":")).encode("utf-8")
+    if len(text) == 15:
+        return text
+    if len(text) < 15:
+        return text.ljust(15, b" ")
+    return text[:15]
 
 
 def encrypt_remit_data(payload: dict, financial_number: str) -> str:
     """
-    يولّد 32 بايت:
-    - البلوك الأول (0..15): iv لكي يأخذه التطبيق كـ IV (sublist(0, 16))
-    - البلوك الثاني (16..31): مشفر بـ CTR بدءاً من (iv + 1) لكي يطابق فك التطبيق للـ 32 بايت كاملة
+    يولّد 32 بايت (iv 16 بايت + ciphertext 16 بايت) بحيث:
+    - sublist(0, 16) = iv
+    - sublist(0, 32) يحتوي على iv متبوعاً بالـ 16 بايت المشفرة
     """
     key_str = build_encryption_key(financial_number)
     key_bytes = key_str.encode("utf-8")[:32]
     iv = os.urandom(16)
 
-    plain_short = _build_15byte_payload(payload)
+    plain_15 = _build_short_json(payload)
     padder = padding.PKCS7(128).padder()
-    padded_16 = padder.update(plain_short) + padder.finalize()  # 16 bytes
+    padded_16 = padder.update(plain_15) + padder.finalize()
 
-    iv_plus_1 = _increment_iv_128(iv, 1)
-    block1_cipher = Cipher(algorithms.AES(key_bytes), modes.CTR(iv_plus_1)).encryptor()
-    block1 = block1_cipher.update(padded_16) + block1_cipher.finalize()
-
-    return base64.b64encode(iv + block1).decode("utf-8")
+    cipher = Cipher(algorithms.AES(key_bytes), modes.CTR(iv))
+    encryptor = cipher.encryptor()
+    enc_16 = (encryptor.update(padded_16) + encryptor.finalize())[:16]
+    return base64.b64encode(iv + enc_16).decode("utf-8")
 
 
 def decrypt_remit_data(data_b64: str, financial_number: str) -> dict:
     """
-    يفك 32 بايت (iv 16 بايت + block1 16 بايت) للتحقق من صحتها.
+    يفك 32 بايت (iv 16 بايت + ciphertext 16 بايت) للتحقق من صحتها.
     """
     raw = base64.b64decode(data_b64.strip())
     if len(raw) < 32:
-        raise ValueError("البيانات المشفرة يجب أن تكون 32 بايت على الأقل")
+        raise ValueError(f"طول البيانات غير كافٍ: {len(raw)} بايت (المطلوب 32)")
 
     iv = raw[:16]
-    block1 = raw[16:32]
+    enc_16 = raw[16:32]
 
     key_str = build_encryption_key(financial_number)
     key_bytes = key_str.encode("utf-8")[:32]
 
-    iv_plus_1 = _increment_iv_128(iv, 1)
-    cipher = Cipher(algorithms.AES(key_bytes), modes.CTR(iv_plus_1))
+    cipher = Cipher(algorithms.AES(key_bytes), modes.CTR(iv))
     decryptor = cipher.decryptor()
-    padded_16 = decryptor.update(block1) + decryptor.finalize()
+    padded_16 = decryptor.update(enc_16) + decryptor.finalize()
 
     unpadder = padding.PKCS7(128).unpadder()
     plain_bytes = unpadder.update(padded_16) + unpadder.finalize()
-    parsed = json.loads(plain_bytes.decode("utf-8"))
-
-    if isinstance(parsed, dict) and "lat" not in parsed:
-        if "a" in parsed and "o" in parsed:
-            return {"lat": parsed["a"], "lng": parsed["o"]}
+    parsed = json.loads(plain_bytes.decode("utf-8").strip())
+    if isinstance(parsed, dict):
         if "x" in parsed and "y" in parsed:
             return {"lat": parsed["x"], "lng": parsed["y"]}
-    return parsed
+        return parsed
+    return {"raw": parsed}
 
 
 @app.get("/")
@@ -213,33 +199,41 @@ def clear_requests_api():
 
 @app.post("/api/test-crypto")
 def test_crypto_api(req: DecryptTestRequest):
-    fn = req.financial_number.strip()
-    key_str = build_encryption_key(fn)
-    key_bytes = key_str.encode("utf-8")[:32]
+    try:
+        fn = req.financial_number.strip()
+        key_str = build_encryption_key(fn)
+        key_bytes = key_str.encode("utf-8")[:32]
 
-    if req.data_b64 and req.data_b64.strip():
-        decrypted = decrypt_remit_data(req.data_b64.strip(), fn)
+        if req.data_b64 and req.data_b64.strip():
+            decrypted = decrypt_remit_data(req.data_b64.strip(), fn)
+            return {
+                "ok": True,
+                "mode": "decrypt",
+                "financial_number": fn,
+                "derived_key_32_utf8": key_bytes.decode("utf-8", errors="replace"),
+                "decrypted_payload": decrypted,
+            }
+
+        sample_payload = {
+            "lat": float(req.lat if req.lat is not None else CURRENT_SETTINGS["lat"]),
+            "lng": float(req.lng if req.lng is not None else CURRENT_SETTINGS["lng"]),
+        }
+        token = encrypt_remit_data(sample_payload, fn)
+        decrypted = decrypt_remit_data(token, fn)
         return {
-            "mode": "decrypt",
+            "ok": True,
+            "mode": "encrypt_and_verify",
             "financial_number": fn,
             "derived_key_32_utf8": key_bytes.decode("utf-8", errors="replace"),
-            "decrypted_payload": decrypted,
+            "sample_payload": sample_payload,
+            "encrypted_data": token,
+            "verified_decrypted": decrypted,
         }
-
-    sample_payload = {
-        "lat": float(req.lat if req.lat is not None else CURRENT_SETTINGS["lat"]),
-        "lng": float(req.lng if req.lng is not None else CURRENT_SETTINGS["lng"]),
-    }
-    token = encrypt_remit_data(sample_payload, fn)
-    decrypted = decrypt_remit_data(token, fn)
-    return {
-        "mode": "encrypt_and_verify",
-        "financial_number": fn,
-        "derived_key_32_utf8": key_bytes.decode("utf-8", errors="replace"),
-        "sample_payload": sample_payload,
-        "encrypted_data": token,
-        "verified_decrypted": decrypted,
-    }
+    except Exception as e:
+        return JSONResponse(
+            status_code=400,
+            content={"ok": False, "error": f"{type(e).__name__}: {e}"},
+        )
 
 
 @app.get("/admin", response_class=HTMLResponse)
