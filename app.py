@@ -110,7 +110,7 @@ def encrypt_remit_data(payload: dict, financial_number: str) -> str:
   key_str = build_encryption_key(financial_number)
   key_bytes = key_str.encode("utf-8")[:32]
 
-  # AES-CTR يتطلب nonce بطول 16 بايت
+  # nonce بطول 16 بايت في البداية ليتوافق مع أول 16 بايت من IV في التطبيق
   nonce_16 = os.urandom(16)
 
   plain_short = _build_short_json(payload)
@@ -121,8 +121,7 @@ def encrypt_remit_data(payload: dict, financial_number: str) -> str:
   encryptor = cipher.encryptor()
   enc_16 = encryptor.update(padded_16) + encryptor.finalize()
 
-  # ناتج بطول 32 بايت ليتوافق مع sublist(0, 32) و sublist(0, 16) في التطبيق
-  raw_32 = enc_16 + nonce_16
+  raw_32 = nonce_16 + enc_16
   return base64.b64encode(raw_32).decode("utf-8")
 
 
@@ -131,8 +130,8 @@ def decrypt_remit_data(data_b64: str, financial_number: str) -> dict:
   if len(raw) < 32:
     raise ValueError(f"طول البيانات غير كافٍ: {len(raw)} بايت")
 
-  enc_16 = raw[:16]
-  nonce_16 = raw[16:32]
+  nonce_16 = raw[:16]
+  enc_16 = raw[16:32]
 
   key_str = build_encryption_key(financial_number)
   key_bytes = key_str.encode("utf-8")[:32]
