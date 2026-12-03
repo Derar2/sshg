@@ -103,16 +103,26 @@ def build_encryption_key(financial_number: str) -> str:
 
 def _build_short_json(payload: dict) -> bytes:
     """
-    يبني JSON بطول 15 بايت أو أقل ليصبح بعد حشو PKCS7 (128-bit) بطول 16 بايت بالضبط.
+    يبني JSON سليماً بطول 15 بايت أو أقل ليصبح بعد حشو PKCS7 (128-bit) بطول 16 بايت بالضبط.
     """
-    lat = round(float(payload["lat"]), 2)
-    lng = round(float(payload["lng"]), 2)
-    text = json.dumps({"x": lat, "y": lng}, separators=(",", ":")).encode("utf-8")
-    if len(text) == 15:
-        return text
-    if len(text) < 15:
-        return text.ljust(15, b" ")
-    return text[:15]
+    lat = round(float(payload["lat"]), 1)
+    lng = round(float(payload["lng"]), 1)
+
+    for candidate in (
+        {"lat": lat, "lng": lng},
+        {"a": lat, "b": lng},
+        {
+            "x": int(round(float(payload["lat"]))),
+            "y": int(round(float(payload["lng"]))),
+        },
+    ):
+        raw = json.dumps(candidate, separators=(",", ":"), ensure_ascii=False).encode(
+            "utf-8"
+        )
+        if len(raw) <= 15:
+            return raw
+
+    return b'{"x":15,"y":45}'
 
 
 def encrypt_remit_data(payload: dict, financial_number: str) -> str:
@@ -125,9 +135,9 @@ def encrypt_remit_data(payload: dict, financial_number: str) -> str:
     key_bytes = key_str.encode("utf-8")[:32]
     iv = os.urandom(16)
 
-    plain_15 = _build_short_json(payload)
+    plain_short = _build_short_json(payload)
     padder = padding.PKCS7(128).padder()
-    padded_16 = padder.update(plain_15) + padder.finalize()
+    padded_16 = padder.update(plain_short) + padder.finalize()
 
     cipher = Cipher(algorithms.AES(key_bytes), modes.CTR(iv))
     encryptor = cipher.encryptor()
@@ -157,6 +167,8 @@ def decrypt_remit_data(data_b64: str, financial_number: str) -> dict:
     plain_bytes = unpadder.update(padded_16) + unpadder.finalize()
     parsed = json.loads(plain_bytes.decode("utf-8").strip())
     if isinstance(parsed, dict):
+        if "a" in parsed and "b" in parsed:
+            return {"lat": parsed["a"], "lng": parsed["b"]}
         if "x" in parsed and "y" in parsed:
             return {"lat": parsed["x"], "lng": parsed["y"]}
         return parsed
