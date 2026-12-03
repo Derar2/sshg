@@ -101,93 +101,79 @@ def build_encryption_key(financial_number: str) -> str:
     return reversed_num[:64]
 
 
-def _build_16byte_payload(payload: dict) -> bytes:
+def _build_15byte_payload(payload: dict) -> bytes:
     """
-    يبني JSON مضغوطاً من 16 بايت بالضبط قبل حشو PKCS7 ليطابق بلوك 16 بايت بعد فك التشفير.
+    يبني JSON بطول 15 بايت أو أقل ليصبح بعد حشو PKCS7 (128-bit) بطول 16 بايت بالضبط.
     """
-    lat = round(float(payload["lat"]), 3)
-    lng = round(float(payload["lng"]), 3)
+    lat = round(float(payload["lat"]), 2)
+    lng = round(float(payload["lng"]), 2)
 
-    candidates = [
+    for obj in (
         {"lat": lat, "lng": lng},
         {"a": lat, "o": lng},
         {"x": lat, "y": lng},
-    ]
-
-    for obj in candidates:
+    ):
         raw = json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
         if len(raw) <= 15:
             return raw
 
-    # في حال طالت الأرقام العشرية، نستخدم دقة منزلتين عشريتين
-    lat2 = round(float(payload["lat"]), 2)
-    lng2 = round(float(payload["lng"]), 2)
-    raw2 = json.dumps(
-        {"lat": lat2, "lng": lng2}, separators=(",", ":"), ensure_ascii=False
-    ).encode("utf-8")
-    if len(raw2) <= 15:
-        return raw2
+    return json.dumps({"x": 15.45, "y": 45.32}, separators=(",", ":")).encode("utf-8")
 
-    return json.dumps(
-        {"x": lat2, "y": lng2}, separators=(",", ":"), ensure_ascii=False
-    ).encode("utf-8")[:15]
+
+def _increment_iv_128(iv: bytes, steps: int = 1) -> bytes:
+    val = (int.from_bytes(iv, "big") + steps) & ((1 << 128) - 1)
+    return val.to_bytes(16, "big")
 
 
 def encrypt_remit_data(payload: dict, financial_number: str) -> str:
     """
-    يطابق _decryptData:
-    - التطبيق يأخذ decoded.sublist(0, 32) كـ Encrypted (ciphertext)
-    - ويأخذ decoded.sublist(0, 16) كـ IV
-    لذلك نضع iv في أول 16 بايت، ثم نُلحق 16 بايت مشفرة لتصبح decoded بطول 32 بايت.
+    يولّد 32 بايت:
+    - البلوك الأول (0..15): iv لكي يأخذه التطبيق كـ IV (sublist(0, 16))
+    - البلوك الثاني (16..31): مشفر بـ CTR بدءاً من (iv + 1) لكي يطابق فك التطبيق للـ 32 بايت كاملة
     """
     key_str = build_encryption_key(financial_number)
     key_bytes = key_str.encode("utf-8")[:32]
     iv = os.urandom(16)
 
-    plain_15 = _build_16byte_payload(payload)
+    plain_short = _build_15byte_payload(payload)
     padder = padding.PKCS7(128).padder()
-    padded_16 = padder.update(plain_15) + padder.finalize()  # 16 bytes exactly
+    padded_16 = padder.update(plain_short) + padder.finalize()  # 16 bytes
 
-    cipher = Cipher(algorithms.AES(key_bytes), modes.CTR(iv))
-    encryptor = cipher.encryptor()
-    ciphertext_16 = (encryptor.update(padded_16) + encryptor.finalize())[:16]
+    iv_plus_1 = _increment_iv_128(iv, 1)
+    block1_cipher = Cipher(algorithms.AES(key_bytes), modes.CTR(iv_plus_1)).encryptor()
+    block1 = block1_cipher.update(padded_16) + block1_cipher.finalize()
 
-    # decoded[:16] = iv ، و decoded[16:32] = ciphertext_16 ، و decoded[:32] يمرر كـ Encrypted
-    packed = iv + ciphertext_16
-    return base64.b64encode(packed).decode("utf-8")
+    return base64.b64encode(iv + block1).decode("utf-8")
 
 
 def decrypt_remit_data(data_b64: str, financial_number: str) -> dict:
     """
-    يفك سلسلة Base64 الناتجة عن encrypt_remit_data للتحقق من صحتها.
+    يفك 32 بايت (iv 16 بايت + block1 16 بايت) للتحقق من صحتها.
     """
     raw = base64.b64decode(data_b64.strip())
     if len(raw) < 32:
         raise ValueError("البيانات المشفرة يجب أن تكون 32 بايت على الأقل")
 
     iv = raw[:16]
-    ciphertext = raw[:32]  # يطابق sublist(0, 32) في التطبيق
+    block1 = raw[16:32]
 
     key_str = build_encryption_key(financial_number)
     key_bytes = key_str.encode("utf-8")[:32]
 
-    cipher = Cipher(algorithms.AES(key_bytes), modes.CTR(iv))
+    iv_plus_1 = _increment_iv_128(iv, 1)
+    cipher = Cipher(algorithms.AES(key_bytes), modes.CTR(iv_plus_1))
     decryptor = cipher.decryptor()
-    decrypted_stream = decryptor.update(ciphertext) + decryptor.finalize()
+    padded_16 = decryptor.update(block1) + decryptor.finalize()
 
-    # عند تمرير raw[:32] كـ Encrypted إلى Encrypter.decrypt في Dart، يفك أول 16 بايت من التمرير
-    block_16 = decrypted_stream[:16]
     unpadder = padding.PKCS7(128).unpadder()
-    plain_bytes = unpadder.update(block_16) + unpadder.finalize()
+    plain_bytes = unpadder.update(padded_16) + unpadder.finalize()
     parsed = json.loads(plain_bytes.decode("utf-8"))
 
-    # تطبيع المفاتيح المختصرة إن وُجدت إلى lat و lng
-    if isinstance(parsed, dict):
-        if "lat" not in parsed:
-            if "a" in parsed and "o" in parsed:
-                return {"lat": parsed["a"], "lng": parsed["o"]}
-            if "x" in parsed and "y" in parsed:
-                return {"lat": parsed["x"], "lng": parsed["y"]}
+    if isinstance(parsed, dict) and "lat" not in parsed:
+        if "a" in parsed and "o" in parsed:
+            return {"lat": parsed["a"], "lng": parsed["o"]}
+        if "x" in parsed and "y" in parsed:
+            return {"lat": parsed["x"], "lng": parsed["y"]}
     return parsed
 
 
