@@ -101,24 +101,60 @@ def build_encryption_key(financial_number: str) -> str:
     return reversed_num[:64]
 
 
+def _build_16byte_payload(payload: dict) -> bytes:
+    """
+    يبني JSON مضغوطاً من 16 بايت بالضبط قبل حشو PKCS7 ليطابق بلوك 16 بايت بعد فك التشفير.
+    """
+    lat = round(float(payload["lat"]), 3)
+    lng = round(float(payload["lng"]), 3)
+
+    candidates = [
+        {"lat": lat, "lng": lng},
+        {"a": lat, "o": lng},
+        {"x": lat, "y": lng},
+    ]
+
+    for obj in candidates:
+        raw = json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        if len(raw) <= 15:
+            return raw
+
+    # في حال طالت الأرقام العشرية، نستخدم دقة منزلتين عشريتين
+    lat2 = round(float(payload["lat"]), 2)
+    lng2 = round(float(payload["lng"]), 2)
+    raw2 = json.dumps(
+        {"lat": lat2, "lng": lng2}, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+    if len(raw2) <= 15:
+        return raw2
+
+    return json.dumps(
+        {"x": lat2, "y": lng2}, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")[:15]
+
+
 def encrypt_remit_data(payload: dict, financial_number: str) -> str:
     """
-    يولّد سلسلة Base64 تحتوي على:
-    iv (16 bytes) + ciphertext (AES-256-CTR / AESMode.sic مع PKCS7)
+    يطابق _decryptData:
+    - التطبيق يأخذ decoded.sublist(0, 32) كـ Encrypted (ciphertext)
+    - ويأخذ decoded.sublist(0, 16) كـ IV
+    لذلك نضع iv في أول 16 بايت، ثم نُلحق 16 بايت مشفرة لتصبح decoded بطول 32 بايت.
     """
     key_str = build_encryption_key(financial_number)
     key_bytes = key_str.encode("utf-8")[:32]
     iv = os.urandom(16)
 
-    raw_json = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    plain_15 = _build_16byte_payload(payload)
     padder = padding.PKCS7(128).padder()
-    padded_bytes = padder.update(raw_json) + padder.finalize()
+    padded_16 = padder.update(plain_15) + padder.finalize()  # 16 bytes exactly
 
     cipher = Cipher(algorithms.AES(key_bytes), modes.CTR(iv))
     encryptor = cipher.encryptor()
-    ciphertext = encryptor.update(padded_bytes) + encryptor.finalize()
+    ciphertext_16 = (encryptor.update(padded_16) + encryptor.finalize())[:16]
 
-    return base64.b64encode(iv + ciphertext).decode("utf-8")
+    # decoded[:16] = iv ، و decoded[16:32] = ciphertext_16 ، و decoded[:32] يمرر كـ Encrypted
+    packed = iv + ciphertext_16
+    return base64.b64encode(packed).decode("utf-8")
 
 
 def decrypt_remit_data(data_b64: str, financial_number: str) -> dict:
@@ -126,21 +162,33 @@ def decrypt_remit_data(data_b64: str, financial_number: str) -> dict:
     يفك سلسلة Base64 الناتجة عن encrypt_remit_data للتحقق من صحتها.
     """
     raw = base64.b64decode(data_b64.strip())
-    if len(raw) < 17:
-        raise ValueError("البيانات المشفرة قصيرة جداً")
+    if len(raw) < 32:
+        raise ValueError("البيانات المشفرة يجب أن تكون 32 بايت على الأقل")
+
     iv = raw[:16]
-    ciphertext = raw[16:]
+    ciphertext = raw[:32]  # يطابق sublist(0, 32) في التطبيق
 
     key_str = build_encryption_key(financial_number)
     key_bytes = key_str.encode("utf-8")[:32]
 
     cipher = Cipher(algorithms.AES(key_bytes), modes.CTR(iv))
     decryptor = cipher.decryptor()
-    padded_plain = decryptor.update(ciphertext) + decryptor.finalize()
+    decrypted_stream = decryptor.update(ciphertext) + decryptor.finalize()
 
+    # عند تمرير raw[:32] كـ Encrypted إلى Encrypter.decrypt في Dart، يفك أول 16 بايت من التمرير
+    block_16 = decrypted_stream[:16]
     unpadder = padding.PKCS7(128).unpadder()
-    plain_bytes = unpadder.update(padded_plain) + unpadder.finalize()
-    return json.loads(plain_bytes.decode("utf-8"))
+    plain_bytes = unpadder.update(block_16) + unpadder.finalize()
+    parsed = json.loads(plain_bytes.decode("utf-8"))
+
+    # تطبيع المفاتيح المختصرة إن وُجدت إلى lat و lng
+    if isinstance(parsed, dict):
+        if "lat" not in parsed:
+            if "a" in parsed and "o" in parsed:
+                return {"lat": parsed["a"], "lng": parsed["o"]}
+            if "x" in parsed and "y" in parsed:
+                return {"lat": parsed["x"], "lng": parsed["y"]}
+    return parsed
 
 
 @app.get("/")
@@ -354,7 +402,7 @@ def admin_panel():
 
       <div class="field">
         <label for="test_fn">الرقم المالي (financial_number)</label>
-        <input id="test_fn" type="text" value="917336552307" class="mono" />
+        <input id="test_fn" type="text" value="504238" class="mono" />
       </div>
 
       <div class="field">
