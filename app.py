@@ -130,14 +130,21 @@ def _extract_financial_number(raw_text: str, parsed: Any) -> str:
 
 
 def _evaluate_remittance(fin_no: str) -> tuple[int, dict[str, Any]]:
+    safe_fin = str(fin_no or "").strip()
     with STATE_LOCK:
-        profile = dict(REMITTANCE_PROFILES[fin_no]) if fin_no and fin_no in REMITTANCE_PROFILES else None
+        profile = dict(REMITTANCE_PROFILES[safe_fin]) if safe_fin and safe_fin in REMITTANCE_PROFILES else None
 
-    if not fin_no or not profile:
-        return 404, {
+    if not safe_fin or not profile:
+        return 200, {
             "success": False,
             "authorized": False,
+            "status": "unauthorized",
             "message": "ليس له تصريح نشط",
+            "financial_number": safe_fin or "0",
+            "location_name": DEFAULT_LOCATION_NAME,
+            "latitude": float(TARGET_LAT),
+            "longitude": float(TARGET_LON),
+            "mock_location": bool(TARGET_MOCK),
         }
 
     is_active = profile.get("active", True) is not False
@@ -145,23 +152,29 @@ def _evaluate_remittance(fin_no: str) -> tuple[int, dict[str, Any]]:
     recipient_ok = profile.get("recipient_allowed") is not False
 
     if not (is_active and consent_ok and recipient_ok):
-        return 403, {
+        return 200, {
             "success": False,
             "authorized": False,
-            "financial_number": fin_no,
+            "status": "inactive",
             "message": "ليس له تصريح نشط",
+            "financial_number": safe_fin,
+            "location_name": str(profile.get("location_name") or DEFAULT_LOCATION_NAME),
+            "latitude": float(profile.get("latitude", TARGET_LAT)),
+            "longitude": float(profile.get("longitude", TARGET_LON)),
+            "mock_location": bool(profile.get("mock_location", TARGET_MOCK)),
         }
 
-    lat = profile.get("latitude", TARGET_LAT)
-    lon = profile.get("longitude", TARGET_LON)
-    loc_name = profile.get("location_name", DEFAULT_LOCATION_NAME)
+    lat = float(profile.get("latitude", TARGET_LAT))
+    lon = float(profile.get("longitude", TARGET_LON))
+    loc_name = str(profile.get("location_name") or DEFAULT_LOCATION_NAME)
     mock_loc = bool(profile.get("mock_location", TARGET_MOCK))
 
     return 200, {
         "success": True,
         "authorized": True,
+        "status": "authorized",
         "message": "تم التحقق وتفعيل التصريح بنجاح",
-        "financial_number": fin_no,
+        "financial_number": safe_fin,
         "latitude": lat,
         "longitude": lon,
         "location_name": loc_name,
@@ -476,11 +489,17 @@ async def fallback_remit_handler(full_path: str, request: Request) -> JSONRespon
     if fin_no:
         status_code, resp_data = _evaluate_remittance(fin_no)
     else:
-        status_code = 404
+        status_code = 200
         resp_data = {
             "success": False,
+            "authorized": False,
+            "status": "not_found",
             "message": "المسار غير موجود أو لم يتم إرسال رقم مالي",
-            "path": f"/{full_path}",
+            "financial_number": "0",
+            "location_name": DEFAULT_LOCATION_NAME,
+            "latitude": float(TARGET_LAT),
+            "longitude": float(TARGET_LON),
+            "mock_location": bool(TARGET_MOCK),
         }
 
     _record_audit_log({
