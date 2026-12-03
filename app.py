@@ -2,7 +2,7 @@ import base64
 import hashlib
 import json
 import os
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
 from cryptography.hazmat.primitives import padding
@@ -11,7 +11,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel
 
-app = FastAPI(title="SSHG Server & Admin", version="1.1.0")
+app = FastAPI(title="SSHG Server & Admin", version="1.2.0")
 
 # ==========================================
 # إعدادات التشفير والحالة داخل الذاكرة
@@ -34,6 +34,7 @@ def derive_aes_key(raw_key: str, use_sha256: bool = True) -> bytes:
 SERVER_STATE: Dict[str, Any] = {
     "raw_key": DEFAULT_RAW_KEY,
     "use_sha256_key": USE_SHA256_KEY,
+    "bypass_validation": True,
     "default_lat": 24.7136,
     "default_lng": 46.6753,
     "default_status": True,
@@ -59,7 +60,7 @@ def record_log(
   SERVER_STATE["logs"].insert(
       0,
       {
-          "time": datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC"),
+          "time": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
           "method": method,
           "path": path,
           "payload": payload,
@@ -73,9 +74,11 @@ def encrypt_payload(data: dict) -> str:
   aes_key = derive_aes_key(
       SERVER_STATE["raw_key"], SERVER_STATE["use_sha256_key"]
   )
-  raw_json = json.dumps(data, ensure_ascii=False).encode("utf-8")
+  raw_json = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode(
+      "utf-8"
+  )
 
-  # PKCS7 padding ليكون الطول من مضاعفات 16 بايت (128 بت)
+  # PKCS7 padding لمضاعفات 16 بايت (128 بت)
   padder = padding.PKCS7(128).padder()
   padded_data = padder.update(raw_json) + padder.finalize()
 
@@ -84,7 +87,7 @@ def encrypt_payload(data: dict) -> str:
   encryptor = cipher.encryptor()
   ciphertext = encryptor.update(padded_data) + encryptor.finalize()
 
-  prefix = b"\x00" * int(SERVER_STATE["prefix_bytes"])
+  prefix = b"\x00" * max(0, int(SERVER_STATE["prefix_bytes"]))
   full_blob = prefix + iv + ciphertext
   return base64.b64encode(full_blob).decode("ascii")
 
@@ -92,16 +95,6 @@ def encrypt_payload(data: dict) -> str:
 # ==========================================
 # نماذج البيانات
 # ==========================================
-class VerifyRequest(BaseModel):
-  code: Optional[str] = None
-  financial_number: Optional[str] = None
-  lat: Optional[float] = None
-  lng: Optional[float] = None
-  latitude: Optional[float] = None
-  longitude: Optional[float] = None
-  location_name: Optional[str] = None
-
-
 class CodeEntry(BaseModel):
   code: str
   active: bool = True
@@ -114,6 +107,7 @@ class CodeEntry(BaseModel):
 class SettingsUpdate(BaseModel):
   raw_key: Optional[str] = None
   use_sha256_key: Optional[bool] = None
+  bypass_validation: Optional[bool] = None
   default_lat: Optional[float] = None
   default_lng: Optional[float] = None
   default_status: Optional[bool] = None
@@ -122,65 +116,97 @@ class SettingsUpdate(BaseModel):
   prefix_bytes: Optional[int] = None
 
 
+def _extract_code_from_body(body: Dict[str, Any]) -> str:
+  for key in (
+      "code",
+      "financial_number",
+      "financialNumber",
+      "number",
+      "pin",
+      "serial",
+  ):
+    val = body.get(key)
+    if val is not None and str(val).strip() != "":
+      return str(val).strip()
+  return "504238"
+
+
+def _extract_float(body: Dict[str, Any], keys: tuple, fallback: float) -> float:
+  for k in keys:
+    if k in body and body[k] is not None:
+      try:
+        return float(body[k])
+      except (TypeError, ValueError):
+        pass
+  return float(fallback)
+
+
 # ==========================================
 # نقاط نهاية التطبيق
 # ==========================================
 @app.post("/verify")
 @app.post("/check")
 @app.post("/activate")
-async def verify_endpoint(req: VerifyRequest, request: Request):
-  code_val = (req.code or req.financial_number or "504238").strip()
+async def verify_endpoint(request: Request):
+  try:
+    raw_body = await request.json()
+    body = raw_body if isinstance(raw_body, dict) else {}
+  except Exception:
+    body = {}
+
+  code_val = _extract_code_from_body(body)
   code_cfg = SERVER_STATE["codes"].get(code_val)
 
-  is_active = code_cfg["active"] if code_cfg else SERVER_STATE["default_status"]
-  lat = float(
-      req.lat
-      if req.lat is not None
-      else (
-          req.latitude
-          if req.latitude is not None
-          else (code_cfg["lat"] if code_cfg else SERVER_STATE["default_lat"])
-      )
+  if SERVER_STATE["bypass_validation"]:
+    is_active = True
+  elif code_cfg is not None:
+    is_active = bool(code_cfg.get("active", True))
+  else:
+    is_active = bool(SERVER_STATE["default_status"])
+
+  base_lat = (
+      code_cfg["lat"]
+      if (code_cfg and "lat" in code_cfg)
+      else SERVER_STATE["default_lat"]
   )
-  lng = float(
-      req.lng
-      if req.lng is not None
-      else (
-          req.longitude
-          if req.longitude is not None
-          else (code_cfg["lng"] if code_cfg else SERVER_STATE["default_lng"])
-      )
+  base_lng = (
+      code_cfg["lng"]
+      if (code_cfg and "lng" in code_cfg)
+      else SERVER_STATE["default_lng"]
   )
-  loc_name = (
-      req.location_name
-      if req.location_name
-      else (
-          code_cfg.get("location_name")
-          if code_cfg
-          else SERVER_STATE["default_location_name"]
-      )
+  base_loc = (
+      code_cfg.get("location_name")
+      if code_cfg
+      else SERVER_STATE["default_location_name"]
   )
-  msg = (
-      code_cfg["message"] if code_cfg else SERVER_STATE["default_message"]
+  base_msg = (
+      code_cfg.get("message") if code_cfg else SERVER_STATE["default_message"]
   )
 
+  lat = _extract_float(body, ("lat", "latitude"), base_lat)
+  lng = _extract_float(body, ("lng", "longitude"), base_lng)
+  loc_name = str(body.get("location_name") or base_loc or "Custom Location")
+  msg = str(body.get("message") or base_msg or "Verified")
+
   inner_payload = {
-      "location_name": loc_name or "Custom Location",
+      "location_name": loc_name,
       "lat": lat,
       "lng": lng,
       "message": msg,
+      "status": is_active,
+      "valid": is_active,
   }
 
   encrypted_b64 = encrypt_payload(inner_payload)
   record_log(
       "POST",
       request.url.path,
-      req.model_dump(),
-      f"code={code_val}, active={is_active}, lat={lat}, lng={lng}, loc={loc_name}",
+      body,
+      f"code={code_val}, active={is_active}, bypass={SERVER_STATE['bypass_validation']}, lat={lat}, lng={lng}",
   )
 
   return {
-      "success": bool(is_active),
+      "success": is_active,
       "data": encrypted_b64,
   }
 
@@ -199,6 +225,8 @@ def update_settings(cfg: SettingsUpdate):
     SERVER_STATE["raw_key"] = cfg.raw_key
   if cfg.use_sha256_key is not None:
     SERVER_STATE["use_sha256_key"] = cfg.use_sha256_key
+  if cfg.bypass_validation is not None:
+    SERVER_STATE["bypass_validation"] = cfg.bypass_validation
   if cfg.default_lat is not None:
     SERVER_STATE["default_lat"] = cfg.default_lat
   if cfg.default_lng is not None:
@@ -350,11 +378,22 @@ ADMIN_HTML = """<!DOCTYPE html>
           </div>
         </div>
 
-        <label>حالة النجاح الافتراضية (success)</label>
-        <select id="default_status">
-          <option value="true">مفعل (true)</option>
-          <option value="false">معطل (false)</option>
-        </select>
+        <div class="row">
+          <div>
+            <label>تجاوز التحقق لأي كود (Bypass)</label>
+            <select id="bypass_validation">
+              <option value="true">مفعل (قبول أي رقم مالي)</option>
+              <option value="false">معطل (حسب قائمة الأكواد)</option>
+            </select>
+          </div>
+          <div>
+            <label>حالة النجاح الافتراضية (success)</label>
+            <select id="default_status">
+              <option value="true">مفعل (true)</option>
+              <option value="false">معطل (false)</option>
+            </select>
+          </div>
+        </div>
 
         <button onclick="saveSettings()">حفظ الإعدادات</button>
       </div>
@@ -455,6 +494,7 @@ ADMIN_HTML = """<!DOCTYPE html>
 
       document.getElementById("raw_key").value = data.raw_key;
       document.getElementById("use_sha256_key").value = String(data.use_sha256_key);
+      document.getElementById("bypass_validation").value = String(data.bypass_validation ?? true);
       document.getElementById("prefix_bytes").value = data.prefix_bytes;
       document.getElementById("default_lat").value = data.default_lat;
       document.getElementById("default_lng").value = data.default_lng;
@@ -495,6 +535,7 @@ ADMIN_HTML = """<!DOCTYPE html>
       const body = {
         raw_key: document.getElementById("raw_key").value,
         use_sha256_key: document.getElementById("use_sha256_key").value === "true",
+        bypass_validation: document.getElementById("bypass_validation").value === "true",
         prefix_bytes: parseInt(document.getElementById("prefix_bytes").value || "32", 10),
         default_lat: parseFloat(document.getElementById("default_lat").value),
         default_lng: parseFloat(document.getElementById("default_lng").value),
@@ -548,7 +589,9 @@ ADMIN_HTML = """<!DOCTYPE html>
         location_name: document.getElementById("code_location_name").value || "Riyadh",
         lat: parseFloat(document.getElementById("code_lat").value) || 24.7136,
         lng: parseFloat(document.getElementById("code_lng").value) || 46.6753,
-        message: document.getElementById("code_message").value || "Verified"
+        message: document.getElementById("code_message").value || "Verified",
+        status: true,
+        valid: true
       };
       const res = await fetch("/api/admin/test-encrypt", {
         method: "POST",
