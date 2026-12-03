@@ -59,11 +59,12 @@ RECIPIENT_ALLOWED_DEFAULT: bool | None = _parse_optional_bool(os.environ.get("RE
 CONSENT_HEADER: str = (os.environ.get("CONSENT_HEADER") or DEFAULT_CONSENT_HEADER).strip()
 CONSENT_FIELD: str = (os.environ.get("CONSENT_FIELD") or DEFAULT_CONSENT_FIELD).strip()
 
-# خريطة ربط رقم الحوالة بالإحداثيات (والتصريح فقط إذا تم تحديده صراحةً)
+# خريطة ربط رقم الحوالة / الرقم المالي بالإحداثيات والتصريح
 DEFAULT_REMITTANCE_PROFILES: dict[str, dict[str, Any]] = {
     "917336552307": {
         "latitude": 15.9433,
         "longitude": 48.7872,
+        "location_name": "سيئون، حضرموت",
         "mock_location": False,
         "location_consent": None,
         "recipient_allowed": None,
@@ -290,7 +291,6 @@ def apply_location_and_consent(
                 parsed["mock_location"] = mock
                 modified = True
 
-            # لا يتم تعديل التصريح إلا إذا تم تحديد قيمة صريحة له (ليست None)
             if consent_granted is not None and consent_field:
                 if parsed.get(consent_field) != consent_granted:
                     parsed[consent_field] = consent_granted
@@ -328,6 +328,7 @@ def match_remittance_profile(raw_text: str, parsed_json: Any) -> tuple[str | Non
             return ref_no, profile
 
     candidate_keys = {
+        "financial_number",
         "remittance_no",
         "remittance_number",
         "transfer_no",
@@ -361,6 +362,13 @@ def match_remittance_profile(raw_text: str, parsed_json: Any) -> tuple[str | Non
     return None, None
 
 
+def _record_audit_log(entry: dict[str, Any]) -> None:
+    with STATE_LOCK:
+        AUDIT_LOGS.insert(0, entry)
+        if len(AUDIT_LOGS) > MAX_LOGS:
+            del AUDIT_LOGS[MAX_LOGS:]
+
+
 HTML_DASHBOARD = """<!DOCTYPE html>
 <html lang="ar" dir="rtl">
 <head>
@@ -391,17 +399,18 @@ HTML_DASHBOARD = """<!DOCTYPE html>
 <body>
   <div class="wrap">
     <div class="card">
-      <h1>تعديل الإحداثيات والتصريح عبر رقم الحوالة</h1>
+      <h1>تعديل الإحداثيات والتصريح عبر رقم الحوالة / الرقم المالي</h1>
       <div class="muted">
         الوجهة: <code>https://qtbshilin.com:9090</code> —
-        الافتراضي: خط العرض <code>{{LAT}}</code> | خط الطول <code>{{LON}}</code> | mock: <code>{{MOCK}}</code> | التصريح غير المحدد يبقى على وضعه العادي
+        الافتراضي: خط العرض <code>{{LAT}}</code> | خط الطول <code>{{LON}}</code> | mock: <code>{{MOCK}}</code>
       </div>
       <form id="sendForm" onsubmit="submitRemittance(event)">
         <div class="grid">
-          <input id="targetPath" type="text" value="/api/remittance/receive" placeholder="مسار الوجهة (مثال: /api/...)" required />
-          <input id="remittanceNo" type="text" placeholder="رقم الحوالة (مثال: 917336552307)" required />
+          <input id="targetPath" type="text" value="/api/check_remit_location_1" placeholder="مسار الوجهة (مثال: /api/check_remit_location_1)" required />
+          <input id="remittanceNo" type="text" placeholder="الرقم المالي / رقم الحوالة" required />
           <input id="latInput" type="text" value="15.9433" placeholder="خط العرض (latitude)" />
           <input id="lonInput" type="text" value="48.7872" placeholder="خط الطول (longitude)" />
+          <input id="locationNameInput" type="text" value="سيئون، حضرموت" placeholder="اسم الموقع (location_name)" />
           <select id="recipientAllowedSelect">
             <option value="" selected>تصريح المستلم: بدون تعديل (الوضع العادي)</option>
             <option value="true">تصريح المستلم: مسموح (authorized)</option>
@@ -448,7 +457,7 @@ HTML_DASHBOARD = """<!DOCTYPE html>
       const statusEl = document.getElementById('sendStatus');
       const refNo = document.getElementById('remittanceNo').value.trim();
       if (!refNo) {
-        statusEl.textContent = 'أدخل رقم الحوالة أولًا لحفظ الإحداثيات.';
+        statusEl.textContent = 'أدخل الرقم المالي أو رقم الحوالة أولًا لحفظ الإحداثيات.';
         return;
       }
 
@@ -456,6 +465,7 @@ HTML_DASHBOARD = """<!DOCTYPE html>
         remittance_no: refNo,
         latitude: document.getElementById('latInput').value.trim(),
         longitude: document.getElementById('lonInput').value.trim(),
+        location_name: document.getElementById('locationNameInput').value.trim(),
         mock_location: false,
         location_consent: parseOptionalBoolSelect('consentSelect'),
         recipient_allowed: parseOptionalBoolSelect('recipientAllowedSelect')
@@ -468,14 +478,14 @@ HTML_DASHBOARD = """<!DOCTYPE html>
       });
       const data = await res.json();
       statusEl.textContent = data.ok
-        ? 'تم حفظ إحداثيات رقم الحوالة ' + refNo + ' (التصريح غير المحدد يبقى على وضعه العادي)'
+        ? 'تم حفظ بيانات الرقم ' + refNo + ' بنجاح'
         : 'تعذر حفظ القاعدة: ' + (data.error || '');
     }
 
     async function submitRemittance(ev) {
       ev.preventDefault();
       const statusEl = document.getElementById('sendStatus');
-      statusEl.textContent = 'جاري الإرسال إلى https://qtbshilin.com:9090 ...';
+      statusEl.textContent = 'جاري الإرسال ...';
 
       const payload = {
         target_path: document.getElementById('targetPath').value.trim(),
@@ -483,6 +493,7 @@ HTML_DASHBOARD = """<!DOCTYPE html>
         remittance_no: document.getElementById('remittanceNo').value.trim(),
         latitude: document.getElementById('latInput').value.trim(),
         longitude: document.getElementById('lonInput').value.trim(),
+        location_name: document.getElementById('locationNameInput').value.trim(),
         mock_location: false,
         location_consent: parseOptionalBoolSelect('consentSelect'),
         recipient_allowed: parseOptionalBoolSelect('recipientAllowedSelect')
@@ -496,7 +507,7 @@ HTML_DASHBOARD = """<!DOCTYPE html>
         });
         const data = await res.json();
         statusEl.textContent = data.ok
-          ? 'تم الإرسال — حالة الوجهة: ' + data.status
+          ? 'تم الإرسال — الحالة: ' + data.status
           : 'فشل الإرسال — ' + (data.error || data.status);
         await fetchLogs();
       } catch (err) {
@@ -585,7 +596,7 @@ async def upsert_remittance_profile(request: Request) -> JSONResponse:
     except Exception:
         return JSONResponse({"ok": False, "error": "Invalid JSON"}, status_code=400)
 
-    ref_no = str(data.get("remittance_no") or "").strip()
+    ref_no = str(data.get("remittance_no") or data.get("financial_number") or "").strip()
     if not ref_no:
         return JSONResponse({"ok": False, "error": "remittance_no is required"}, status_code=400)
 
@@ -595,6 +606,7 @@ async def upsert_remittance_profile(request: Request) -> JSONResponse:
     except Exception:
         return JSONResponse({"ok": False, "error": "Invalid latitude or longitude"}, status_code=400)
 
+    location_name = str(data.get("location_name") or "سيئون، حضرموت").strip()
     recipient_allowed = _parse_optional_bool(data.get("recipient_allowed"))
     location_consent = _parse_optional_bool(data.get("location_consent"))
     mock_location = bool(data.get("mock_location", False))
@@ -602,6 +614,7 @@ async def upsert_remittance_profile(request: Request) -> JSONResponse:
     profile: dict[str, Any] = {
         "latitude": lat,
         "longitude": lon,
+        "location_name": location_name,
         "mock_location": mock_location,
         "location_consent": location_consent,
         "recipient_allowed": recipient_allowed,
@@ -618,6 +631,78 @@ async def upsert_remittance_profile(request: Request) -> JSONResponse:
     return JSONResponse({"ok": True, "remittance_no": ref_no, "profile": profile})
 
 
+@app.post("/api/check_remit_location_1")
+async def direct_check_remit_location(request: Request) -> JSONResponse:
+    raw_body = await request.body()
+    raw_text = raw_body.decode("utf-8", errors="ignore")
+    try:
+        parsed = json.loads(raw_text) if raw_text else {}
+    except Exception:
+        parsed = {}
+
+    fin_no = ""
+    if isinstance(parsed, dict):
+        fin_no = str(
+            parsed.get("financial_number")
+            or parsed.get("remittance_no")
+            or parsed.get("code")
+            or ""
+        ).strip()
+
+    matched_ref, profile = match_remittance_profile(raw_text, parsed)
+    lookup_key = fin_no or matched_ref
+
+    with STATE_LOCK:
+        if not profile and lookup_key and lookup_key in REMITTANCE_PROFILES:
+            profile = dict(REMITTANCE_PROFILES[lookup_key])
+
+    is_authorized = False
+    if profile is not None:
+        consent_ok = profile.get("location_consent") is not False
+        recipient_ok = profile.get("recipient_allowed") is not False
+        is_authorized = consent_ok and recipient_ok
+
+    if not lookup_key or not profile or not is_authorized:
+        resp_data: dict[str, Any] = {
+            "success": False,
+            "message": "ليس له تصريح نشط",
+        }
+        status_code = 404
+    else:
+        lat = profile.get("latitude", TARGET_LAT)
+        lon = profile.get("longitude", TARGET_LON)
+        resp_data = {
+            "success": True,
+            "message": "تم التحقق وتفعيل التصريح بنجاح",
+            "financial_number": lookup_key,
+            "latitude": lat,
+            "longitude": lon,
+            "location_name": profile.get("location_name", "سيئون، حضرموت"),
+            "mock_location": profile.get("mock_location", False),
+        }
+        status_code = 200
+
+    _record_audit_log({
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "source": "direct_remit_check",
+        "method": "POST",
+        "path": "/api/check_remit_location_1",
+        "upstream_status": status_code,
+        "modified": True,
+        "geo_summary": {
+            "latitude": resp_data.get("latitude"),
+            "longitude": resp_data.get("longitude"),
+            "mock_location": resp_data.get("mock_location"),
+            "matched_remittance_no": lookup_key,
+        },
+        "headers": sanitize_headers(dict(request.headers)),
+        "body_preview": raw_text[:600],
+        "upstream_response": json.dumps(resp_data, ensure_ascii=False),
+    })
+
+    return JSONResponse(content=resp_data, status_code=status_code)
+
+
 @app.post("/__audit/send")
 async def send_from_dashboard(request: Request) -> JSONResponse:
     try:
@@ -625,7 +710,7 @@ async def send_from_dashboard(request: Request) -> JSONResponse:
     except Exception:
         return JSONResponse({"ok": False, "error": "Invalid JSON payload"}, status_code=400)
 
-    target_endpoint = str(payload.get("target_path") or "/api/remittance/receive").strip()
+    target_endpoint = str(payload.get("target_path") or "/api/check_remit_location_1").strip()
     if not target_endpoint.startswith("/"):
         target_endpoint = "/" + target_endpoint
 
@@ -660,6 +745,7 @@ async def send_from_dashboard(request: Request) -> JSONResponse:
         lon_num = TARGET_LON
 
     body_dict: dict[str, Any] = {
+        "financial_number": ref_no,
         "remittance_no": ref_no,
         "latitude": lat_num,
         "longitude": lon_num,
@@ -727,10 +813,7 @@ async def send_from_dashboard(request: Request) -> JSONResponse:
             "body_preview": forwarded_body[:800].decode("utf-8", errors="replace"),
             "upstream_response": err_text,
         }
-        with STATE_LOCK:
-            AUDIT_LOGS.insert(0, entry)
-            if len(AUDIT_LOGS) > MAX_LOGS:
-                del AUDIT_LOGS[MAX_LOGS:]
+        _record_audit_log(entry)
         return JSONResponse({"ok": False, "status": 502, "error": err_text, "entry": entry}, status_code=502)
 
     resp_text = resp_bytes.decode("utf-8", errors="replace")
@@ -746,10 +829,7 @@ async def send_from_dashboard(request: Request) -> JSONResponse:
         "body_preview": forwarded_body[:800].decode("utf-8", errors="replace"),
         "upstream_response": resp_text[:800],
     }
-    with STATE_LOCK:
-        AUDIT_LOGS.insert(0, entry)
-        if len(AUDIT_LOGS) > MAX_LOGS:
-            del AUDIT_LOGS[MAX_LOGS:]
+    _record_audit_log(entry)
 
     return JSONResponse({"ok": True, "status": status_code, "response": resp_text, "entry": entry})
 
@@ -835,34 +915,28 @@ async def audit_and_forward(full_path: str, request: Request) -> Response:
         resp_headers = {}
     except Exception as e:
         err_msg = f"Upstream error: {e}".encode("utf-8")
-        with STATE_LOCK:
-            AUDIT_LOGS.insert(0, {
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-                "method": request.method,
-                "path": target_path,
-                "upstream_status": 502,
-                "modified": modified,
-                "geo_summary": geo_summary,
-                "headers": sanitize_headers(dict(request.headers)),
-                "body_preview": forwarded_body[:600].decode("utf-8", errors="replace"),
-            })
-            if len(AUDIT_LOGS) > MAX_LOGS:
-                del AUDIT_LOGS[MAX_LOGS:]
-        return Response(content=err_msg, status_code=502)
-
-    with STATE_LOCK:
-        AUDIT_LOGS.insert(0, {
+        _record_audit_log({
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "method": request.method,
             "path": target_path,
-            "upstream_status": status_code,
+            "upstream_status": 502,
             "modified": modified,
             "geo_summary": geo_summary,
             "headers": sanitize_headers(dict(request.headers)),
             "body_preview": forwarded_body[:600].decode("utf-8", errors="replace"),
         })
-        if len(AUDIT_LOGS) > MAX_LOGS:
-            del AUDIT_LOGS[MAX_LOGS:]
+        return Response(content=err_msg, status_code=502)
+
+    _record_audit_log({
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "method": request.method,
+        "path": target_path,
+        "upstream_status": status_code,
+        "modified": modified,
+        "geo_summary": geo_summary,
+        "headers": sanitize_headers(dict(request.headers)),
+        "body_preview": forwarded_body[:600].decode("utf-8", errors="replace"),
+    })
 
     return Response(content=resp_bytes, status_code=status_code, headers=resp_headers)
 
