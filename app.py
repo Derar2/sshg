@@ -129,57 +129,104 @@ def _extract_financial_number(raw_text: str, parsed: Any) -> str:
     return ""
 
 
+def _build_payload(
+    *,
+    is_success: bool,
+    status_text: str,
+    msg: str,
+    fin_no: str,
+    lat: float,
+    lon: float,
+    loc_name: str,
+    mock_loc: bool,
+) -> dict[str, Any]:
+    now_iso = datetime.now(timezone.utc).isoformat()
+    base_fields: dict[str, Any] = {
+        "success": bool(is_success),
+        "authorized": bool(is_success),
+        "status": str(status_text),
+        "message": str(msg),
+        "msg": str(msg),
+        "error": "" if is_success else str(msg),
+        "financial_number": str(fin_no),
+        "financialNumber": str(fin_no),
+        "remittance_no": str(fin_no),
+        "remittance_number": str(fin_no),
+        "remittanceNumber": str(fin_no),
+        "code": str(fin_no),
+        "id": str(fin_no),
+        "latitude": float(lat),
+        "longitude": float(lon),
+        "lat": float(lat),
+        "lng": float(lon),
+        "location_name": str(loc_name),
+        "locationName": str(loc_name),
+        "address": str(loc_name),
+        "city": str(loc_name),
+        "region": str(loc_name),
+        "governorate": str(loc_name),
+        "mock_location": bool(mock_loc),
+        "mockLocation": bool(mock_loc),
+        "token": "authorized_session_token" if is_success else "",
+        "created_at": now_iso,
+        "updated_at": now_iso,
+        "expires_at": "2099-12-31T23:59:59Z",
+    }
+    return {
+        **base_fields,
+        "data": dict(base_fields),
+        "result": dict(base_fields),
+    }
+
+
 def _evaluate_remittance(fin_no: str) -> tuple[int, dict[str, Any]]:
     safe_fin = str(fin_no or "").strip()
     with STATE_LOCK:
         profile = dict(REMITTANCE_PROFILES[safe_fin]) if safe_fin and safe_fin in REMITTANCE_PROFILES else None
 
     if not safe_fin or not profile:
-        return 200, {
-            "success": False,
-            "authorized": False,
-            "status": "unauthorized",
-            "message": "ليس له تصريح نشط",
-            "financial_number": safe_fin or "0",
-            "location_name": DEFAULT_LOCATION_NAME,
-            "latitude": float(TARGET_LAT),
-            "longitude": float(TARGET_LON),
-            "mock_location": bool(TARGET_MOCK),
-        }
+        return 200, _build_payload(
+            is_success=False,
+            status_text="unauthorized",
+            msg="ليس له تصريح نشط",
+            fin_no=safe_fin or "0",
+            lat=float(TARGET_LAT),
+            lon=float(TARGET_LON),
+            loc_name=DEFAULT_LOCATION_NAME,
+            mock_loc=bool(TARGET_MOCK),
+        )
 
     is_active = profile.get("active", True) is not False
     consent_ok = profile.get("location_consent") is not False
     recipient_ok = profile.get("recipient_allowed") is not False
-
-    if not (is_active and consent_ok and recipient_ok):
-        return 200, {
-            "success": False,
-            "authorized": False,
-            "status": "inactive",
-            "message": "ليس له تصريح نشط",
-            "financial_number": safe_fin,
-            "location_name": str(profile.get("location_name") or DEFAULT_LOCATION_NAME),
-            "latitude": float(profile.get("latitude", TARGET_LAT)),
-            "longitude": float(profile.get("longitude", TARGET_LON)),
-            "mock_location": bool(profile.get("mock_location", TARGET_MOCK)),
-        }
 
     lat = float(profile.get("latitude", TARGET_LAT))
     lon = float(profile.get("longitude", TARGET_LON))
     loc_name = str(profile.get("location_name") or DEFAULT_LOCATION_NAME)
     mock_loc = bool(profile.get("mock_location", TARGET_MOCK))
 
-    return 200, {
-        "success": True,
-        "authorized": True,
-        "status": "authorized",
-        "message": "تم التحقق وتفعيل التصريح بنجاح",
-        "financial_number": safe_fin,
-        "latitude": lat,
-        "longitude": lon,
-        "location_name": loc_name,
-        "mock_location": mock_loc,
-    }
+    if not (is_active and consent_ok and recipient_ok):
+        return 200, _build_payload(
+            is_success=False,
+            status_text="inactive",
+            msg="ليس له تصريح نشط",
+            fin_no=safe_fin,
+            lat=lat,
+            lon=lon,
+            loc_name=loc_name,
+            mock_loc=mock_loc,
+        )
+
+    return 200, _build_payload(
+        is_success=True,
+        status_text="authorized",
+        msg="تم التحقق وتفعيل التصريح بنجاح",
+        fin_no=safe_fin,
+        lat=lat,
+        lon=lon,
+        loc_name=loc_name,
+        mock_loc=mock_loc,
+    )
 
 
 HTML_DASHBOARD = """<!DOCTYPE html>
@@ -490,17 +537,16 @@ async def fallback_remit_handler(full_path: str, request: Request) -> JSONRespon
         status_code, resp_data = _evaluate_remittance(fin_no)
     else:
         status_code = 200
-        resp_data = {
-            "success": False,
-            "authorized": False,
-            "status": "not_found",
-            "message": "المسار غير موجود أو لم يتم إرسال رقم مالي",
-            "financial_number": "0",
-            "location_name": DEFAULT_LOCATION_NAME,
-            "latitude": float(TARGET_LAT),
-            "longitude": float(TARGET_LON),
-            "mock_location": bool(TARGET_MOCK),
-        }
+        resp_data = _build_payload(
+            is_success=False,
+            status_text="not_found",
+            msg="المسار غير موجود أو لم يتم إرسال رقم مالي",
+            fin_no="0",
+            lat=float(TARGET_LAT),
+            lon=float(TARGET_LON),
+            loc_name=DEFAULT_LOCATION_NAME,
+            mock_loc=bool(TARGET_MOCK),
+        )
 
     _record_audit_log({
         "timestamp": datetime.now(timezone.utc).isoformat(),
