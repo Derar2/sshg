@@ -22,15 +22,21 @@ app.add_middleware(
 )
 
 CONFIG_FILE = Path("config.json")
-MAX_REQUEST_LOGS = 25
+MAX_REQUEST_LOGS = 30
 
 DEFAULT_SETTINGS = {
     "lat": 15.4542,
     "lng": 45.3253,
     "location_name": "الموقع المعتمد",
+    "allowed_numbers": ["504238", "56566852"],
+    "unauthorized_message": "الرقم غير مصرح",
 }
 
 RECENT_REQUESTS: list[dict] = []
+
+
+def normalize_number(value: str | None) -> str:
+  return "".join(str(value or "").strip().split())
 
 
 def load_settings() -> dict:
@@ -38,24 +44,63 @@ def load_settings() -> dict:
     try:
       data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
       if isinstance(data, dict):
+        raw_allowed = data.get("allowed_numbers")
+        if not isinstance(raw_allowed, list):
+          raw_allowed = DEFAULT_SETTINGS["allowed_numbers"]
+        cleaned_allowed = []
+        for item in raw_allowed:
+          n = normalize_number(item)
+          if n and n not in cleaned_allowed:
+            cleaned_allowed.append(n)
+
         return {
             "lat": float(data.get("lat", DEFAULT_SETTINGS["lat"])),
             "lng": float(data.get("lng", DEFAULT_SETTINGS["lng"])),
             "location_name": str(
                 data.get("location_name") or DEFAULT_SETTINGS["location_name"]
-            ),
+            ).strip()
+            or DEFAULT_SETTINGS["location_name"],
+            "allowed_numbers": cleaned_allowed,
+            "unauthorized_message": str(
+                data.get("unauthorized_message")
+                or DEFAULT_SETTINGS["unauthorized_message"]
+            ).strip()
+            or DEFAULT_SETTINGS["unauthorized_message"],
         }
     except Exception:
       pass
-  return dict(DEFAULT_SETTINGS)
+  return {
+      **DEFAULT_SETTINGS,
+      "allowed_numbers": list(DEFAULT_SETTINGS["allowed_numbers"]),
+  }
 
 
 def save_settings(settings: dict) -> dict:
+  raw_allowed = settings.get("allowed_numbers")
+  if isinstance(raw_allowed, str):
+    candidates = raw_allowed.replace(",", "\n").splitlines()
+  elif isinstance(raw_allowed, list):
+    candidates = raw_allowed
+  else:
+    candidates = CURRENT_SETTINGS["allowed_numbers"]
+
+  cleaned_allowed = []
+  for item in candidates:
+    n = normalize_number(item)
+    if n and n not in cleaned_allowed:
+      cleaned_allowed.append(n)
+
   clean = {
       "lat": float(settings["lat"]),
       "lng": float(settings["lng"]),
       "location_name": str(settings["location_name"]).strip()
       or DEFAULT_SETTINGS["location_name"],
+      "allowed_numbers": cleaned_allowed,
+      "unauthorized_message": str(
+          settings.get("unauthorized_message")
+          or DEFAULT_SETTINGS["unauthorized_message"]
+      ).strip()
+      or DEFAULT_SETTINGS["unauthorized_message"],
   }
   try:
     CONFIG_FILE.write_text(
@@ -79,6 +124,8 @@ class LocationSettingsUpdate(BaseModel):
   lat: float
   lng: float
   location_name: str
+  allowed_numbers: list[str] | str | None = None
+  unauthorized_message: str | None = None
 
 
 class DecryptTestRequest(BaseModel):
@@ -89,7 +136,7 @@ class DecryptTestRequest(BaseModel):
 
 
 def build_encryption_key(financial_number: str) -> str:
-  reversed_num = (financial_number or "")[::-1]
+  reversed_num = normalize_number(financial_number)[::-1]
   while len(reversed_num) < 32:
     reversed_num = "hahahah" + reversed_num
   return reversed_num[:64]
@@ -222,7 +269,7 @@ def clear_requests_api():
 @app.post("/api/test-crypto")
 def test_crypto_api(req: DecryptTestRequest):
   try:
-    fn = req.financial_number.strip()
+    fn = normalize_number(req.financial_number)
     key_str = build_encryption_key(fn)
     key_bytes = key_str.encode("utf-8")[:32]
 
@@ -269,7 +316,7 @@ def admin_panel():
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>لوحة تحكم الموقع وسجل الطلبات</title>
+  <title>لوحة تحكم التصريح والموقع وسجل الطلبات</title>
   <style>
     * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
     body {
@@ -280,7 +327,7 @@ def admin_panel():
       padding: 20px;
     }
     .container {
-      max-width: 920px;
+      max-width: 960px;
       margin: 0 auto;
       display: grid;
       grid-template-columns: 1fr 1fr;
@@ -313,7 +360,7 @@ def admin_panel():
       outline: none;
     }
     input:focus, textarea:focus { border-color: #38bdf8; }
-    textarea { min-height: 70px; resize: vertical; font-family: monospace; direction: ltr; text-align: left; }
+    textarea { min-height: 85px; resize: vertical; font-family: monospace; direction: ltr; text-align: left; }
     .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
     button {
       padding: 10px 14px;
@@ -371,13 +418,15 @@ def admin_panel():
       background: #0c4a6e;
       color: #7dd3fc;
     }
+    .badge.ok { background: #064e3b; color: #6ee7b7; }
+    .badge.no { background: #450a0a; color: #fca5a5; }
   </style>
 </head>
 <body>
   <div class="container">
     <div class="card">
-      <h1>إعدادات الموقع المعتمد</h1>
-      <p class="sub">تحديث الإحداثيات واسم الموقع المستخدم في تشفير الرد</p>
+      <h1>إعدادات التصريح والموقع المعتمد</h1>
+      <p class="sub">تحديد الأرقام المالية / الحوالات المصرحة والإحداثيات الجغرافية</p>
 
       <form id="settingsForm">
         <div class="field">
@@ -394,6 +443,16 @@ def admin_panel():
             <label for="lng">خط الطول (lng)</label>
             <input id="lng" name="lng" type="number" step="any" required />
           </div>
+        </div>
+
+        <div class="field">
+          <label for="allowed_numbers">الأرقام المالية / أرقام الحوالات المصرحة (رقم في كل سطر أو مفصول بفاصلة)</label>
+          <textarea id="allowed_numbers" name="allowed_numbers" placeholder="504238&#10;56566852"></textarea>
+        </div>
+
+        <div class="field">
+          <label for="unauthorized_message">رسالة الرفض عند إدخال رقم غير مصرح</label>
+          <input id="unauthorized_message" name="unauthorized_message" type="text" required />
         </div>
 
         <button type="submit">حفظ الإعدادات</button>
@@ -427,7 +486,7 @@ def admin_panel():
       <div class="btn-row" style="justify-content: space-between; margin-bottom: 12px;">
         <div>
           <h2 style="margin: 0;">سجل آخر الطلبات الواردة إلى /api/check_remit_location1</h2>
-          <p class="sub" style="margin: 4px 0 0;">يتحدث تلقائياً كل 3 ثوانٍ لمتابعة وصول ضغطات التطبيق</p>
+          <p class="sub" style="margin: 4px 0 0;">يتحدث تلقائياً كل 3 ثوانٍ لمتابعة حالة التصريح والطلبات</p>
         </div>
         <div class="btn-row">
           <button type="button" class="secondary" id="refreshReqBtn">تحديث الآن</button>
@@ -440,10 +499,10 @@ def admin_panel():
           <thead>
             <tr>
               <th>الوقت (UTC)</th>
-              <th>الطريقة</th>
+              <th>الحالة</th>
               <th>الرقم المالي</th>
-              <th>الموقع المرسل</th>
-              <th>العميل / المصدر</th>
+              <th>الموقع / الإحداثيات</th>
+              <th>الرسالة</th>
             </tr>
           </thead>
           <tbody id="requestsBody">
@@ -472,6 +531,10 @@ def admin_panel():
         document.getElementById("location_name").value = data.location_name ?? "";
         document.getElementById("lat").value = data.lat ?? "";
         document.getElementById("lng").value = data.lng ?? "";
+        document.getElementById("allowed_numbers").value = Array.isArray(data.allowed_numbers)
+          ? data.allowed_numbers.join("\\n")
+          : "";
+        document.getElementById("unauthorized_message").value = data.unauthorized_message ?? "الرقم غير مصرح";
       } catch (e) {
         showMsg("تعذر تحميل الإعدادات الحالية", false);
       }
@@ -483,6 +546,8 @@ def admin_panel():
         location_name: document.getElementById("location_name").value.trim(),
         lat: parseFloat(document.getElementById("lat").value),
         lng: parseFloat(document.getElementById("lng").value),
+        allowed_numbers: document.getElementById("allowed_numbers").value,
+        unauthorized_message: document.getElementById("unauthorized_message").value.trim(),
       };
 
       try {
@@ -493,7 +558,7 @@ def admin_panel():
         });
         if (!res.ok) throw new Error("failed");
         const out = await res.json();
-        showMsg(`تم الحفظ: ${out.settings.location_name} (${out.settings.lat}, ${out.settings.lng})`, true);
+        showMsg(`تم الحفظ (${out.settings.allowed_numbers.length} رقم مصرح): ${out.settings.location_name}`, true);
       } catch (err) {
         showMsg("حدث خطأ أثناء حفظ الإعدادات", false);
       }
@@ -539,10 +604,10 @@ def admin_panel():
         requestsBody.innerHTML = items.map(item => `
           <tr>
             <td class="mono">${escapeHtml(item.timestamp)}</td>
-            <td><span class="badge">${escapeHtml(item.method)}</span></td>
+            <td><span class="badge ${item.authorized ? "ok" : "no"}">${item.authorized ? "مصرح" : "غير مصرح"}</span></td>
             <td class="mono">${escapeHtml(item.financial_number)}</td>
             <td>${escapeHtml(item.location_name)} <span class="mono">(${escapeHtml(item.lat)}, ${escapeHtml(item.lng)})</span></td>
-            <td class="mono">${escapeHtml(item.user_agent || "-")}</td>
+            <td>${escapeHtml(item.message || "-")}</td>
           </tr>
         `).join("");
       } catch (e) {
@@ -578,43 +643,86 @@ async def check_remit_location(request: Request):
     try:
       body = json.loads(raw_body.decode("utf-8")) if raw_body else {}
       if isinstance(body, dict):
-        financial_number = str(body.get("financial_number") or "")
+        financial_number = normalize_number(
+            body.get("financial_number")
+            or body.get("remit_number")
+            or body.get("number")
+            or ""
+        )
         if body.get("lat") is not None:
           lat = float(body["lat"])
         if body.get("lng") is not None:
           lng = float(body["lng"])
         if body.get("location_name"):
-          location_name = str(body["location_name"])
+          location_name = str(body["location_name"]).strip()
     except Exception as e:
       print("BODY PARSE ERROR:", e)
   else:
     qp = request.query_params
-    financial_number = str(qp.get("financial_number") or "")
+    financial_number = normalize_number(
+        qp.get("financial_number")
+        or qp.get("remit_number")
+        or qp.get("number")
+        or ""
+    )
     if qp.get("lat") is not None:
       lat = float(qp["lat"])
     if qp.get("lng") is not None:
       lng = float(qp["lng"])
     if qp.get("location_name"):
-      location_name = str(qp["location_name"])
+      location_name = str(qp["location_name"]).strip()
+
+  allowed_set = set(CURRENT_SETTINGS.get("allowed_numbers") or [])
+  is_authorized = bool(financial_number and financial_number in allowed_set)
+
+  if not is_authorized:
+    unauth_msg = str(
+        CURRENT_SETTINGS.get("unauthorized_message") or "الرقم غير مصرح"
+    )
+    response_payload = {
+        "success": False,
+        "authorized": False,
+        "location_name": location_name,
+        "lat": lat,
+        "lng": lng,
+        "data": "",
+        "message": unauth_msg,
+    }
+    record_request({
+        "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+        "method": request.method,
+        "authorized": False,
+        "financial_number": financial_number,
+        "location_name": location_name,
+        "lat": lat,
+        "lng": lng,
+        "message": unauth_msg,
+    })
+    return JSONResponse(content=response_payload)
 
   inner_data = {"lat": lat, "lng": lng}
   encrypted_data = encrypt_remit_data(inner_data, financial_number)
+  success_msg = "تم التحقق من الرقم المالي بنجاح"
 
   response_payload = {
       "success": True,
+      "authorized": True,
       "location_name": location_name,
+      "lat": lat,
+      "lng": lng,
       "data": encrypted_data,
-      "message": "تم التحقق من الرقم المالي بنجاح",
+      "message": success_msg,
   }
 
   record_request({
       "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
       "method": request.method,
+      "authorized": True,
       "financial_number": financial_number,
       "location_name": location_name,
       "lat": lat,
       "lng": lng,
-      "user_agent": request.headers.get("user-agent", ""),
+      "message": success_msg,
   })
 
   return JSONResponse(content=response_payload)
