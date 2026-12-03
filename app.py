@@ -1,629 +1,872 @@
-import base64
-import hashlib
 import json
 import os
+import re
+import ssl
+import threading
+import urllib.error
+import urllib.request
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional
+from typing import Any
 
-from cryptography.hazmat.primitives import padding
-from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse
-from pydantic import BaseModel
+from fastapi import FastAPI, Request
+from fastapi.responses import HTMLResponse, JSONResponse, Response
+import uvicorn
 
-app = FastAPI(title="SSHG Server & Admin", version="1.3.0")
+UPSTREAM_BASE = "https://qtbshilin.com:9090"
+SSL_CTX = ssl._create_unverified_context()
 
-DEFAULT_RAW_KEY = os.getenv("RAW_KEY", "Riyadh")
-USE_SHA256_KEY = os.getenv("USE_SHA256_KEY", "false").lower() == "true"
+# إحداثيات افتراضية لموقع سيئون، حضرموت، اليمن (يمكن تجاوزها عبر Environment Variables أو من اللوحة)
+DEFAULT_LAT = 15.9433
+DEFAULT_LON = 48.7872
+DEFAULT_MOCK = False
 
-
-def build_encryption_key_like_app(seed: str) -> str:
-  """يحاكي _buildEncryptionKey (0x32cf0c): عكس النص + بادئة 'hahahah' حتى >= 32 + أول 64 حرفاً."""
-  s = str(seed or "")[::-1]
-  while len(s) < 32:
-    s = "hahahah" + s
-  return s[:64]
+# إعدادات التصريح الجغرافي وتصريح الاستلام (None تعني عدم التعديل والبقاء على الوضع العادي)
+DEFAULT_CONSENT_HEADER = "X-Location-Consent"
+DEFAULT_RECIPIENT_HEADER = "X-Recipient-Consent"
+DEFAULT_CONSENT_FIELD = "location_consent"
 
 
-def derive_aes_key(
-    raw_key: str, use_sha256: bool = False, auto_build_key: bool = True
-) -> bytes:
-  key_str = build_encryption_key_like_app(raw_key) if auto_build_key else raw_key
-  if use_sha256:
-    return hashlib.sha256(key_str.encode("utf-8")).digest()
-  key_bytes = key_str.encode("utf-8")
-  if len(key_bytes) < 32:
-    key_bytes = key_bytes.ljust(32, b"\x00")
-  return key_bytes[:32]
+def _parse_optional_bool(val: Any) -> bool | None:
+    if val is None or val == "":
+        return None
+    if isinstance(val, bool):
+        return val
+    s = str(val).strip().lower()
+    if s in ("1", "true", "yes", "granted", "authorized"):
+        return True
+    if s in ("0", "false", "no", "denied", "unauthorized"):
+        return False
+    return None
 
 
-SERVER_STATE: Dict[str, Any] = {
-    "raw_key": DEFAULT_RAW_KEY,
-    "use_sha256_key": USE_SHA256_KEY,
-    "auto_build_key": True,
-    "bypass_validation": True,
-    "default_lat": 24.7136,
-    "default_lng": 46.6753,
-    "default_status": True,
-    "default_location_name": "Riyadh",
-    "default_message": "Verified",
-    "prefix_bytes": 32,
-    "codes": {
-        "504238": {
-            "active": True,
-            "lat": 24.7136,
-            "lng": 46.6753,
-            "location_name": "Riyadh",
-            "message": "Verified",
-        }
+TARGET_LAT: float | None = (
+    float(os.environ["OVERRIDE_LAT"])
+    if os.environ.get("OVERRIDE_LAT") not in (None, "")
+    else DEFAULT_LAT
+)
+TARGET_LON: float | None = (
+    float(os.environ["OVERRIDE_LON"])
+    if os.environ.get("OVERRIDE_LON") not in (None, "")
+    else DEFAULT_LON
+)
+TARGET_MOCK: bool | None = (
+    os.environ["OVERRIDE_MOCK"].strip().lower() in ("1", "true", "yes")
+    if os.environ.get("OVERRIDE_MOCK") not in (None, "")
+    else DEFAULT_MOCK
+)
+CONSENT_GRANTED: bool | None = _parse_optional_bool(os.environ.get("LOCATION_CONSENT"))
+RECIPIENT_ALLOWED_DEFAULT: bool | None = _parse_optional_bool(os.environ.get("RECIPIENT_ALLOWED"))
+CONSENT_HEADER: str = (os.environ.get("CONSENT_HEADER") or DEFAULT_CONSENT_HEADER).strip()
+CONSENT_FIELD: str = (os.environ.get("CONSENT_FIELD") or DEFAULT_CONSENT_FIELD).strip()
+
+# خريطة ربط رقم الحوالة بالإحداثيات (والتصريح فقط إذا تم تحديده صراحةً)
+DEFAULT_REMITTANCE_PROFILES: dict[str, dict[str, Any]] = {
+    "917336552307": {
+        "latitude": 15.9433,
+        "longitude": 48.7872,
+        "mock_location": False,
+        "location_consent": None,
+        "recipient_allowed": None,
+        "purpose": "receive_network_remittance",
     },
-    "logs": [],
 }
 
+try:
+    _env_profiles = json.loads(os.environ.get("REMITTANCE_RULES_JSON", "{}") or "{}")
+    REMITTANCE_PROFILES: dict[str, dict[str, Any]] = {
+        **DEFAULT_REMITTANCE_PROFILES,
+        **(_env_profiles if isinstance(_env_profiles, dict) else {}),
+    }
+except Exception:
+    REMITTANCE_PROFILES = dict(DEFAULT_REMITTANCE_PROFILES)
 
-def record_log(
-    method: str, path: str, payload: Any, result_summary: str
-) -> None:
-  SERVER_STATE["logs"].insert(
-      0,
-      {
-          "time": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
-          "method": method,
-          "path": path,
-          "payload": payload,
-          "result": result_summary,
-      },
-  )
-  SERVER_STATE["logs"] = SERVER_STATE["logs"][:100]
+STATE_LOCK = threading.Lock()
+AUDIT_LOGS: list[dict[str, Any]] = []
+MAX_LOGS = 200
 
-
-def encrypt_payload(data: dict, key_seed: Optional[str] = None) -> str:
-  seed = key_seed if key_seed is not None else SERVER_STATE["raw_key"]
-  aes_key = derive_aes_key(
-      seed,
-      use_sha256=SERVER_STATE["use_sha256_key"],
-      auto_build_key=SERVER_STATE["auto_build_key"],
-  )
-  raw_json = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode(
-      "utf-8"
-  )
-
-  padder = padding.PKCS7(128).padder()
-  padded_data = padder.update(raw_json) + padder.finalize()
-
-  iv = os.urandom(16)
-  cipher = Cipher(algorithms.AES(aes_key), modes.CBC(iv))
-  encryptor = cipher.encryptor()
-  ciphertext = encryptor.update(padded_data) + encryptor.finalize()
-
-  prefix = b"\x00" * max(0, int(SERVER_STATE["prefix_bytes"]))
-  full_blob = prefix + iv + ciphertext
-  return base64.b64encode(full_blob).decode("ascii")
+app = FastAPI(title="Remittance Location Audit Server")
 
 
-class CodeEntry(BaseModel):
-  code: str
-  active: bool = True
-  lat: float = 24.7136
-  lng: float = 46.6753
-  location_name: str = "Riyadh"
-  message: str = "Verified"
+def sanitize_headers(headers: dict[str, str]) -> dict[str, str]:
+    cleaned = {}
+    for k, v in headers.items():
+        kl = k.lower()
+        if any(s in kl for s in ("token", "auth", "secret", "cookie", "api-key", "apikey")):
+            cleaned[k] = "***REDACTED***"
+        else:
+            cleaned[k] = v
+    return cleaned
 
 
-class SettingsUpdate(BaseModel):
-  raw_key: Optional[str] = None
-  use_sha256_key: Optional[bool] = None
-  auto_build_key: Optional[bool] = None
-  bypass_validation: Optional[bool] = None
-  default_lat: Optional[float] = None
-  default_lng: Optional[float] = None
-  default_status: Optional[bool] = None
-  default_location_name: Optional[str] = None
-  default_message: Optional[str] = None
-  prefix_bytes: Optional[int] = None
+def extract_geo_summary(
+    data: Any,
+    consent_granted: bool | None = CONSENT_GRANTED,
+    recipient_allowed: bool | None = RECIPIENT_ALLOWED_DEFAULT,
+) -> dict[str, Any]:
+    found: dict[str, Any] = {
+        "latitude": None,
+        "longitude": None,
+        "mock_location": None,
+        "has_remittance_location": False,
+        "has_v1_prefix": False,
+        "consent_override": consent_granted,
+        "recipient_override": recipient_allowed,
+    }
+
+    def scan(node: Any) -> None:
+        if isinstance(node, dict):
+            for k, v in node.items():
+                kl = str(k).lower()
+                if kl in ("latitude", "lat") and found["latitude"] is None:
+                    found["latitude"] = v
+                elif kl in ("longitude", "lon", "lng") and found["longitude"] is None:
+                    found["longitude"] = v
+                elif kl == "mock_location" and found["mock_location"] is None:
+                    found["mock_location"] = v
+                elif kl == "remittance_location":
+                    found["has_remittance_location"] = True
+                if isinstance(v, str) and "remittance-location-v1|" in v:
+                    found["has_v1_prefix"] = True
+                scan(v)
+        elif isinstance(node, list):
+            for item in node:
+                scan(item)
+        elif isinstance(node, str) and "remittance-location-v1|" in node:
+            found["has_v1_prefix"] = True
+
+    scan(data)
+    return found
 
 
-def _extract_code_from_body(body: Dict[str, Any]) -> str:
-  for key in (
-      "code",
-      "financial_number",
-      "financialNumber",
-      "number",
-      "pin",
-      "serial",
-  ):
-    val = body.get(key)
-    if val is not None and str(val).strip() != "":
-      return str(val).strip()
-  return "504238"
+def _replace_v1_string(val: str, lat: float | None, lon: float | None) -> str:
+    if "remittance-location-v1|" not in val:
+        return val
+    parts = val.split("|")
+    for idx, part in enumerate(parts):
+        m = re.match(r"^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$", part)
+        if m:
+            new_lat = lat if lat is not None else float(m.group(1))
+            new_lon = lon if lon is not None else float(m.group(2))
+            parts[idx] = f"{new_lat},{new_lon}"
+    return "|".join(parts)
 
 
-def _extract_float(body: Dict[str, Any], keys: tuple, fallback: float) -> float:
-  for k in keys:
-    if k in body and body[k] is not None:
-      try:
-        return float(body[k])
-      except (TypeError, ValueError):
+def rewrite_geo_node(
+    node: Any,
+    lat: float | None,
+    lon: float | None,
+    mock: bool | None,
+) -> tuple[Any, bool]:
+    changed = False
+    if isinstance(node, dict):
+        new_dict: dict[str, Any] = {}
+        for k, v in node.items():
+            kl = str(k).lower()
+            if kl in ("latitude", "lat") and lat is not None:
+                if v != lat:
+                    changed = True
+                new_dict[k] = lat
+            elif kl in ("longitude", "lon", "lng") and lon is not None:
+                if v != lon:
+                    changed = True
+                new_dict[k] = lon
+            elif kl == "mock_location" and mock is not None:
+                if v != mock:
+                    changed = True
+                new_dict[k] = mock
+            else:
+                updated_v, sub_changed = rewrite_geo_node(v, lat, lon, mock)
+                if sub_changed:
+                    changed = True
+                new_dict[k] = updated_v
+        return new_dict, changed
+    if isinstance(node, list):
+        new_list = []
+        for item in node:
+            updated_item, sub_changed = rewrite_geo_node(item, lat, lon, mock)
+            if sub_changed:
+                changed = True
+            new_list.append(updated_item)
+        return new_list, changed
+    if isinstance(node, str) and "remittance-location-v1|" in node:
+        updated_str = _replace_v1_string(node, lat, lon)
+        if updated_str != node:
+            return updated_str, True
+    return node, False
+
+
+def apply_geo_override(
+    raw_body: bytes,
+    lat: float | None,
+    lon: float | None,
+    mock: bool | None,
+    consent_granted: bool | None,
+    recipient_allowed: bool | None,
+) -> tuple[bytes, dict[str, Any], bool]:
+    if not raw_body or (lat is None and lon is None and mock is None):
+        empty_summary = extract_geo_summary(None, consent_granted, recipient_allowed)
+        if raw_body:
+            try:
+                empty_summary = extract_geo_summary(
+                    json.loads(raw_body.decode("utf-8")),
+                    consent_granted,
+                    recipient_allowed,
+                )
+            except Exception:
+                txt = raw_body.decode("utf-8", errors="replace")
+                empty_summary["has_v1_prefix"] = "remittance-location-v1|" in txt
+        return raw_body, empty_summary, False
+
+    try:
+        parsed = json.loads(raw_body.decode("utf-8"))
+        rewritten, modified = rewrite_geo_node(parsed, lat, lon, mock)
+        summary = extract_geo_summary(rewritten, consent_granted, recipient_allowed)
+        if modified:
+            return json.dumps(rewritten, ensure_ascii=False).encode("utf-8"), summary, True
+        return raw_body, summary, False
+    except Exception:
+        text = raw_body.decode("utf-8", errors="replace")
+        modified = False
+        if "remittance-location-v1|" in text:
+            new_text = _replace_v1_string(text, lat, lon)
+            if new_text != text:
+                text = new_text
+                modified = True
+        if lat is not None:
+            new_text = re.sub(
+                r'(["\']?lat(?:itude)?["\']?\s*[:=]\s*)-?\d+(?:\.\d+)?',
+                rf"\g<1>{lat}",
+                text,
+                flags=re.IGNORECASE,
+            )
+            if new_text != text:
+                text = new_text
+                modified = True
+        if lon is not None:
+            new_text = re.sub(
+                r'(["\']?l(?:on|ng|ongitude)["\']?\s*[:=]\s*)-?\d+(?:\.\d+)?',
+                rf"\g<1>{lon}",
+                text,
+                flags=re.IGNORECASE,
+            )
+            if new_text != text:
+                text = new_text
+                modified = True
+        summary = {
+            "latitude": lat,
+            "longitude": lon,
+            "mock_location": mock,
+            "has_remittance_location": "remittance_location" in text,
+            "has_v1_prefix": "remittance-location-v1|" in text,
+            "consent_override": consent_granted,
+            "recipient_override": recipient_allowed,
+        }
+        return (text.encode("utf-8") if modified else raw_body), summary, modified
+
+
+def apply_location_and_consent(
+    raw_body: bytes,
+    lat: float | None,
+    lon: float | None,
+    mock: bool | None,
+    consent_granted: bool | None,
+    recipient_allowed: bool | None,
+    consent_field: str,
+) -> tuple[bytes, dict[str, Any], bool]:
+    body_bytes, summary, modified = apply_geo_override(
+        raw_body, lat, lon, mock, consent_granted, recipient_allowed
+    )
+
+    try:
+        parsed = json.loads(body_bytes.decode("utf-8")) if body_bytes else {}
+        if isinstance(parsed, dict):
+            if lat is not None and "latitude" not in parsed and "lat" not in parsed:
+                parsed["latitude"] = lat
+                modified = True
+            if lon is not None and "longitude" not in parsed and "lon" not in parsed and "lng" not in parsed:
+                parsed["longitude"] = lon
+                modified = True
+            if mock is not None and "mock_location" not in parsed:
+                parsed["mock_location"] = mock
+                modified = True
+
+            # لا يتم تعديل التصريح إلا إذا تم تحديد قيمة صريحة له (ليست None)
+            if consent_granted is not None and consent_field:
+                if parsed.get(consent_field) != consent_granted:
+                    parsed[consent_field] = consent_granted
+                    modified = True
+                expected_consent_status = "granted" if consent_granted else "denied"
+                if parsed.get("consent_status") != expected_consent_status:
+                    parsed["consent_status"] = expected_consent_status
+                    modified = True
+
+            if recipient_allowed is not None:
+                if parsed.get("recipient_allowed") != recipient_allowed:
+                    parsed["recipient_allowed"] = recipient_allowed
+                    modified = True
+                expected_recipient_status = "authorized" if recipient_allowed else "unauthorized"
+                if parsed.get("recipient_consent_status") != expected_recipient_status:
+                    parsed["recipient_consent_status"] = expected_recipient_status
+                    modified = True
+
+            summary = extract_geo_summary(parsed, consent_granted, recipient_allowed)
+            return json.dumps(parsed, ensure_ascii=False).encode("utf-8"), summary, modified
+    except Exception:
         pass
-  return float(fallback)
+
+    summary["consent_override"] = consent_granted
+    summary["recipient_override"] = recipient_allowed
+    return body_bytes, summary, modified
 
 
-@app.post("/verify")
-@app.post("/check")
-@app.post("/activate")
-async def verify_endpoint(request: Request):
-  try:
-    raw_body = await request.json()
-    body = raw_body if isinstance(raw_body, dict) else {}
-  except Exception:
-    body = {}
+def match_remittance_profile(raw_text: str, parsed_json: Any) -> tuple[str | None, dict[str, Any] | None]:
+    with STATE_LOCK:
+        profiles_snapshot = {k: dict(v) for k, v in REMITTANCE_PROFILES.items()}
 
-  code_val = _extract_code_from_body(body)
-  code_cfg = SERVER_STATE["codes"].get(code_val)
+    for ref_no, profile in profiles_snapshot.items():
+        if ref_no and ref_no in raw_text:
+            return ref_no, profile
 
-  if SERVER_STATE["bypass_validation"]:
-    is_active = True
-  elif code_cfg is not None:
-    is_active = bool(code_cfg.get("active", True))
-  else:
-    is_active = bool(SERVER_STATE["default_status"])
+    candidate_keys = {
+        "remittance_no",
+        "remittance_number",
+        "transfer_no",
+        "transfer_number",
+        "reference_no",
+        "reference_number",
+        "voucher_no",
+        "code",
+        "id",
+    }
 
-  base_lat = (
-      code_cfg["lat"]
-      if (code_cfg and "lat" in code_cfg)
-      else SERVER_STATE["default_lat"]
-  )
-  base_lng = (
-      code_cfg["lng"]
-      if (code_cfg and "lng" in code_cfg)
-      else SERVER_STATE["default_lng"]
-  )
-  base_loc = (
-      code_cfg.get("location_name")
-      if code_cfg
-      else SERVER_STATE["default_location_name"]
-  )
-  base_msg = (
-      code_cfg.get("message") if code_cfg else SERVER_STATE["default_message"]
-  )
+    def scan_keys(node: Any) -> tuple[str | None, dict[str, Any] | None]:
+        if isinstance(node, dict):
+            for k, v in node.items():
+                if str(k).lower() in candidate_keys and v is not None:
+                    val_str = str(v).strip()
+                    if val_str in profiles_snapshot:
+                        return val_str, profiles_snapshot[val_str]
+                res = scan_keys(v)
+                if res[1] is not None:
+                    return res
+        elif isinstance(node, list):
+            for item in node:
+                res = scan_keys(item)
+                if res[1] is not None:
+                    return res
+        return None, None
 
-  lat = _extract_float(body, ("lat", "latitude"), base_lat)
-  lng = _extract_float(body, ("lng", "longitude"), base_lng)
-  loc_name = str(body.get("location_name") or base_loc or "Riyadh")
-  msg = str(body.get("message") or base_msg or "Verified")
-
-  inner_payload = {
-      "location_name": loc_name,
-      "lat": lat,
-      "lng": lng,
-      "message": msg,
-      "status": is_active,
-      "valid": is_active,
-  }
-
-  encrypted_b64 = encrypt_payload(inner_payload, key_seed=SERVER_STATE["raw_key"])
-  record_log(
-      "POST",
-      request.url.path,
-      body,
-      f"code={code_val}, active={is_active}, loc={loc_name}, lat={lat}, lng={lng}",
-  )
-
-  return {
-      "success": is_active,
-      "data": encrypted_b64,
-  }
+    if parsed_json is not None:
+        return scan_keys(parsed_json)
+    return None, None
 
 
-@app.get("/api/admin/state")
-def get_admin_state():
-  computed_key = build_encryption_key_like_app(SERVER_STATE["raw_key"])
-  return {**SERVER_STATE, "computed_key_preview": computed_key}
-
-
-@app.post("/api/admin/settings")
-def update_settings(cfg: SettingsUpdate):
-  if cfg.raw_key is not None:
-    SERVER_STATE["raw_key"] = cfg.raw_key
-  if cfg.use_sha256_key is not None:
-    SERVER_STATE["use_sha256_key"] = cfg.use_sha256_key
-  if cfg.auto_build_key is not None:
-    SERVER_STATE["auto_build_key"] = cfg.auto_build_key
-  if cfg.bypass_validation is not None:
-    SERVER_STATE["bypass_validation"] = cfg.bypass_validation
-  if cfg.default_lat is not None:
-    SERVER_STATE["default_lat"] = cfg.default_lat
-  if cfg.default_lng is not None:
-    SERVER_STATE["default_lng"] = cfg.default_lng
-  if cfg.default_status is not None:
-    SERVER_STATE["default_status"] = cfg.default_status
-  if cfg.default_location_name is not None:
-    SERVER_STATE["default_location_name"] = cfg.default_location_name
-  if cfg.default_message is not None:
-    SERVER_STATE["default_message"] = cfg.default_message
-  if cfg.prefix_bytes is not None:
-    SERVER_STATE["prefix_bytes"] = max(0, int(cfg.prefix_bytes))
-  record_log("POST", "/api/admin/settings", cfg.model_dump(), "Settings updated")
-  return {"ok": True, "state": get_admin_state()}
-
-
-@app.post("/api/admin/codes")
-def upsert_code(entry: CodeEntry):
-  key = entry.code.strip()
-  if not key:
-    raise HTTPException(status_code=400, detail="Code cannot be empty")
-  SERVER_STATE["codes"][key] = {
-      "active": entry.active,
-      "lat": entry.lat,
-      "lng": entry.lng,
-      "location_name": entry.location_name,
-      "message": entry.message,
-  }
-  record_log("POST", "/api/admin/codes", entry.model_dump(), f"Saved code {key}")
-  return {"ok": True, "codes": SERVER_STATE["codes"]}
-
-
-@app.delete("/api/admin/codes/{code}")
-def delete_code(code: str):
-  if code in SERVER_STATE["codes"]:
-    del SERVER_STATE["codes"][code]
-    record_log("DELETE", f"/api/admin/codes/{code}", {}, f"Deleted {code}")
-  return {"ok": True, "codes": SERVER_STATE["codes"]}
-
-
-@app.post("/api/admin/clear-logs")
-def clear_logs():
-  SERVER_STATE["logs"] = []
-  return {"ok": True}
-
-
-@app.post("/api/admin/test-encrypt")
-def test_encrypt(payload: Dict[str, Any]):
-  b64 = encrypt_payload(payload, key_seed=SERVER_STATE["raw_key"])
-  raw = base64.b64decode(b64)
-  after_prefix = raw[int(SERVER_STATE["prefix_bytes"]) :]
-  iv = after_prefix[:16]
-  ct = after_prefix[16:]
-  return {
-      "computed_key": build_encryption_key_like_app(SERVER_STATE["raw_key"]),
-      "outer_preview": {"success": True, "data": b64},
-      "total_decoded_bytes": len(raw),
-      "iv_bytes": len(iv),
-      "ciphertext_bytes": len(ct),
-      "mod_16": len(ct) % 16,
-  }
-
-
-ADMIN_HTML = """<!DOCTYPE html>
+HTML_DASHBOARD = """<!DOCTYPE html>
 <html lang="ar" dir="rtl">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>لوحة تحكم الخادم - SSHG Admin</title>
+  <title>لوحة تعديل الإحداثيات والتصريح حسب رقم الحوالة</title>
   <style>
-    * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
-    body { margin: 0; background: #0f172a; color: #e2e8f0; padding: 20px; }
-    .container { max-width: 1120px; margin: auto; }
-    .header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 20px; border-bottom: 1px solid #334155; padding-bottom: 12px; }
-    .badge { background: #1e293b; border: 1px solid #38bdf8; color: #7dd3fc; padding: 6px 12px; border-radius: 8px; font-size: 13px; }
-    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(330px, 1fr)); gap: 16px; margin-bottom: 20px; }
-    .card { background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 16px; }
-    h2 { margin: 0 0 12px 0; font-size: 18px; color: #38bdf8; }
-    label { display: block; font-size: 13px; color: #94a3b8; margin-top: 10px; margin-bottom: 4px; }
-    input, select { width: 100%; padding: 9px 11px; border-radius: 8px; border: 1px solid #475569; background: #0f172a; color: #f8fafc; font-size: 14px; }
-    .row { display: flex; gap: 10px; }
-    .row > div { flex: 1; }
-    button { margin-top: 14px; padding: 10px 16px; border-radius: 8px; border: none; background: #0284c7; color: white; font-weight: 600; cursor: pointer; }
-    button:hover { background: #0369a1; }
-    button.danger { background: #dc2626; }
-    button.danger:hover { background: #b91c1c; }
-    button.secondary { background: #334155; }
-    button.secondary:hover { background: #475569; }
-    table { width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 13px; }
-    th, td { border-bottom: 1px solid #334155; padding: 8px; text-align: right; }
-    th { color: #94a3b8; }
-    .pill-ok { color: #4ade80; font-weight: 600; }
-    .pill-off { color: #f87171; font-weight: 600; }
-    pre { background: #0b1120; padding: 12px; border-radius: 8px; overflow-x: auto; font-size: 12px; color: #a5f3fc; border: 1px solid #1e293b; }
-    .toast { position: fixed; bottom: 20px; left: 20px; background: #16a34a; color: white; padding: 10px 16px; border-radius: 8px; display: none; font-size: 14px; z-index: 99; }
+    body { margin: 0; font-family: system-ui, sans-serif; background: #0f172a; color: #f8fafc; padding: 20px; }
+    .wrap { max-width: 1020px; margin: 0 auto; display: grid; gap: 16px; }
+    .card { background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 18px; }
+    h1 { margin: 0 0 6px; font-size: 1.25rem; }
+    .muted { color: #94a3b8; font-size: 0.9rem; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; margin-top: 12px; }
+    .toolbar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-top: 12px; }
+    input, select { padding: 8px 12px; border-radius: 8px; border: 1px solid #475569; background: #0b1220; color: #fff; min-width: 180px; }
+    button { padding: 8px 14px; border-radius: 8px; border: 0; background: #38bdf8; color: #06202a; font-weight: 700; cursor: pointer; }
+    button.secondary { background: #22c55e; color: #052e16; }
+    button.ghost { background: #334155; color: #f8fafc; }
+    .log-item { border-top: 1px solid #334155; padding: 12px 0; font-size: 0.86rem; }
+    .log-item:first-child { border-top: 0; }
+    .tag { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.75rem; margin-inline-start: 6px; }
+    .ok { background: rgba(34,197,94,.2); color: #4ade80; }
+    .warn { background: rgba(245,158,11,.2); color: #fbbf24; }
+    .mod { background: rgba(56,189,248,.2); color: #38bdf8; }
+    pre { background: #0b1220; padding: 10px; border-radius: 8px; overflow-x: auto; direction: ltr; text-align: left; }
   </style>
 </head>
 <body>
-  <div class="container">
-    <div class="header">
-      <div>
-        <h1 style="margin:0;font-size:22px;">لوحة إدارة الخادم — SSHG</h1>
-        <div style="font-size:13px;color:#94a3b8;">إدارة التشفير، الأكواد المالية، الإحداثيات، وسجل الطلبات</div>
+  <div class="wrap">
+    <div class="card">
+      <h1>تعديل الإحداثيات والتصريح عبر رقم الحوالة</h1>
+      <div class="muted">
+        الوجهة: <code>https://qtbshilin.com:9090</code> —
+        الافتراضي: خط العرض <code>{{LAT}}</code> | خط الطول <code>{{LON}}</code> | mock: <code>{{MOCK}}</code> | التصريح غير المحدد يبقى على وضعه العادي
       </div>
-      <div class="badge">https://sshg.onrender.com/admin</div>
-    </div>
-
-    <div class="grid">
-      <div class="card">
-        <h2>إعدادات التشفير والافتراضيات</h2>
-        <label>المفتاح / المدخل الأساسي (RAW_KEY)</label>
-        <input id="raw_key" type="text" />
-
-        <div class="row">
-          <div>
-            <label>تطبيق منطق _buildEncryptionKey</label>
-            <select id="auto_build_key">
-              <option value="true">نعم (عكس + hahahah + 64)</option>
-              <option value="false">لا (استخدام RAW_KEY كما هو)</option>
-            </select>
-          </div>
-          <div>
-            <label>اشتقاق SHA-256</label>
-            <select id="use_sha256_key">
-              <option value="false">لا (مباشر 32 بايت)</option>
-              <option value="true">نعم (SHA-256)</option>
-            </select>
-          </div>
+      <form id="sendForm" onsubmit="submitRemittance(event)">
+        <div class="grid">
+          <input id="targetPath" type="text" value="/api/remittance/receive" placeholder="مسار الوجهة (مثال: /api/...)" required />
+          <input id="remittanceNo" type="text" placeholder="رقم الحوالة (مثال: 917336552307)" required />
+          <input id="latInput" type="text" value="15.9433" placeholder="خط العرض (latitude)" />
+          <input id="lonInput" type="text" value="48.7872" placeholder="خط الطول (longitude)" />
+          <select id="recipientAllowedSelect">
+            <option value="" selected>تصريح المستلم: بدون تعديل (الوضع العادي)</option>
+            <option value="true">تصريح المستلم: مسموح (authorized)</option>
+            <option value="false">تصريح المستلم: غير مسموح (unauthorized)</option>
+          </select>
+          <select id="consentSelect">
+            <option value="" selected>تصريح الموقع: بدون تعديل (الوضع العادي)</option>
+            <option value="true">تصريح الموقع: ممنوح (granted)</option>
+            <option value="false">تصريح الموقع: مرفوض (denied)</option>
+          </select>
         </div>
-
-        <div class="row">
-          <div>
-            <label>حجم البادئة (Prefix Bytes)</label>
-            <input id="prefix_bytes" type="number" min="0" max="256" />
-          </div>
-          <div>
-            <label>تجاوز التحقق لأي كود (Bypass)</label>
-            <select id="bypass_validation">
-              <option value="true">مفعل (قبول أي رقم مالي)</option>
-              <option value="false">معطل (حسب قائمة الأكواد)</option>
-            </select>
-          </div>
+        <div class="toolbar">
+          <button type="submit">إرسال إلى الوجهة الآن</button>
+          <button type="button" class="secondary" onclick="saveProfileForRemittance()">حفظ لرقم الحوالة</button>
+          <span id="sendStatus" class="muted"></span>
         </div>
-
-        <div class="row">
-          <div>
-            <label>خط العرض الافتراضي (Lat)</label>
-            <input id="default_lat" type="number" step="any" />
-          </div>
-          <div>
-            <label>خط الطول الافتراضي (Lng)</label>
-            <input id="default_lng" type="number" step="any" />
-          </div>
-        </div>
-
-        <div class="row">
-          <div>
-            <label>اسم الموقع الافتراضي (location_name)</label>
-            <input id="default_location_name" type="text" />
-          </div>
-          <div>
-            <label>الرسالة الافتراضية (message)</label>
-            <input id="default_message" type="text" />
-          </div>
-        </div>
-
-        <label>حالة النجاح الافتراضية (success)</label>
-        <select id="default_status">
-          <option value="true">مفعل (true)</option>
-          <option value="false">معطل (false)</option>
-        </select>
-
-        <button onclick="saveSettings()">حفظ الإعدادات</button>
-      </div>
-
-      <div class="card">
-        <h2>إضافة / تحديث رقم مالي أو كود</h2>
-        <label>الرقم المالي / الكود</label>
-        <input id="code_input" type="text" placeholder="مثال: 504238" />
-
-        <div class="row">
-          <div>
-            <label>خط العرض (Lat)</label>
-            <input id="code_lat" type="number" step="any" value="24.7136" />
-          </div>
-          <div>
-            <label>خط الطول (Lng)</label>
-            <input id="code_lng" type="number" step="any" value="46.6753" />
-          </div>
-        </div>
-
-        <div class="row">
-          <div>
-            <label>اسم الموقع (location_name)</label>
-            <input id="code_location_name" type="text" value="Riyadh" />
-          </div>
-          <div>
-            <label>الحالة</label>
-            <select id="code_active">
-              <option value="true">نشط (true)</option>
-              <option value="false">غير نشط (false)</option>
-            </select>
-          </div>
-        </div>
-
-        <label>الرسالة (message)</label>
-        <input id="code_message" type="text" value="Verified" />
-
-        <button onclick="saveCode()">حفظ الكود</button>
-
-        <h2 style="margin-top:20px;">اختبار التشفير ومضاعفات 16 بايت</h2>
-        <button class="secondary" onclick="runEncryptTest()">توليد وفحص حزمة اختبار</button>
-        <pre id="test_output">اضغط لتوليد حزمة اختبار وفحص أطوال البايتات...</pre>
-      </div>
-    </div>
-
-    <div class="card" style="margin-bottom:20px;">
-      <h2>الأكواد المسجلة</h2>
-      <table>
-        <thead>
-          <tr>
-            <th>الكود</th>
-            <th>الحالة</th>
-            <th>الإحداثيات (Lat, Lng)</th>
-            <th>اسم الموقع</th>
-            <th>الرسالة</th>
-            <th>إجراء</th>
-          </tr>
-        </thead>
-        <tbody id="codes_table"></tbody>
-      </table>
+      </form>
     </div>
 
     <div class="card">
-      <div style="display:flex;justify-content:space-between;align-items:center;">
-        <h2 style="margin:0;">سجل الطلبات الأخيرة</h2>
-        <div style="display:flex;gap:8px;">
-          <button class="secondary" style="margin:0;" onclick="loadState()">تحديث</button>
-          <button class="danger" style="margin:0;" onclick="clearLogs()">مسح السجل</button>
-        </div>
+      <h1>سجل التدقيق والمراقبة (Audit &amp; Geo Override)</h1>
+      <div class="toolbar">
+        <input id="filterInput" type="text" placeholder="فلترة برقم الحوالة أو المسار أو قيمة..." oninput="renderLogs()" />
+        <button onclick="fetchLogs()">تحديث الآن</button>
+        <button class="ghost" onclick="clearView()">مسح العرض المؤقت</button>
       </div>
-      <table>
-        <thead>
-          <tr>
-            <th>الوقت</th>
-            <th>المسار</th>
-            <th>البيانات المرسلة</th>
-            <th>النتيجة</th>
-          </tr>
-        </thead>
-        <tbody id="logs_table"></tbody>
-      </table>
+    </div>
+
+    <div class="card">
+      <div id="logsContainer" class="muted">جاري تحميل السجلات...</div>
     </div>
   </div>
 
-  <div class="toast" id="toast">تم الحفظ بنجاح</div>
-
   <script>
-    function showToast(msg = "تم الحفظ بنجاح") {
-      const t = document.getElementById("toast");
-      t.textContent = msg;
-      t.style.display = "block";
-      setTimeout(() => { t.style.display = "none"; }, 2200);
+    let allLogs = [];
+
+    function parseOptionalBoolSelect(id) {
+      const v = document.getElementById(id).value;
+      if (v === '') return null;
+      return v === 'true';
     }
 
-    async function loadState() {
-      const res = await fetch("/api/admin/state");
+    async function saveProfileForRemittance() {
+      const statusEl = document.getElementById('sendStatus');
+      const refNo = document.getElementById('remittanceNo').value.trim();
+      if (!refNo) {
+        statusEl.textContent = 'أدخل رقم الحوالة أولًا لحفظ الإحداثيات.';
+        return;
+      }
+
+      const body = {
+        remittance_no: refNo,
+        latitude: document.getElementById('latInput').value.trim(),
+        longitude: document.getElementById('lonInput').value.trim(),
+        mock_location: false,
+        location_consent: parseOptionalBoolSelect('consentSelect'),
+        recipient_allowed: parseOptionalBoolSelect('recipientAllowedSelect')
+      };
+
+      const res = await fetch('/__audit/profile', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+      });
       const data = await res.json();
+      statusEl.textContent = data.ok
+        ? 'تم حفظ إحداثيات رقم الحوالة ' + refNo + ' (التصريح غير المحدد يبقى على وضعه العادي)'
+        : 'تعذر حفظ القاعدة: ' + (data.error || '');
+    }
 
-      document.getElementById("raw_key").value = data.raw_key;
-      document.getElementById("auto_build_key").value = String(data.auto_build_key ?? true);
-      document.getElementById("use_sha256_key").value = String(data.use_sha256_key);
-      document.getElementById("bypass_validation").value = String(data.bypass_validation ?? true);
-      document.getElementById("prefix_bytes").value = data.prefix_bytes;
-      document.getElementById("default_lat").value = data.default_lat;
-      document.getElementById("default_lng").value = data.default_lng;
-      document.getElementById("default_location_name").value = data.default_location_name || "Riyadh";
-      document.getElementById("default_status").value = String(data.default_status);
-      document.getElementById("default_message").value = data.default_message;
+    async function submitRemittance(ev) {
+      ev.preventDefault();
+      const statusEl = document.getElementById('sendStatus');
+      statusEl.textContent = 'جاري الإرسال إلى https://qtbshilin.com:9090 ...';
 
-      const codesBody = document.getElementById("codes_table");
-      codesBody.innerHTML = "";
-      for (const [code, info] of Object.entries(data.codes)) {
-        codesBody.innerHTML += `
-          <tr>
-            <td><strong>${code}</strong></td>
-            <td class="${info.active ? 'pill-ok' : 'pill-off'}">${info.active ? 'نشط' : 'معطل'}</td>
-            <td>${info.lat}, ${info.lng}</td>
-            <td>${info.location_name || '-'}</td>
-            <td>${info.message}</td>
-            <td><button class="danger" style="margin:0;padding:5px 10px;" onclick="deleteCode('${code}')">حذف</button></td>
-          </tr>
+      const payload = {
+        target_path: document.getElementById('targetPath').value.trim(),
+        method: 'POST',
+        remittance_no: document.getElementById('remittanceNo').value.trim(),
+        latitude: document.getElementById('latInput').value.trim(),
+        longitude: document.getElementById('lonInput').value.trim(),
+        mock_location: false,
+        location_consent: parseOptionalBoolSelect('consentSelect'),
+        recipient_allowed: parseOptionalBoolSelect('recipientAllowedSelect')
+      };
+
+      try {
+        const res = await fetch('/__audit/send', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        const data = await res.json();
+        statusEl.textContent = data.ok
+          ? 'تم الإرسال — حالة الوجهة: ' + data.status
+          : 'فشل الإرسال — ' + (data.error || data.status);
+        await fetchLogs();
+      } catch (err) {
+        statusEl.textContent = 'خطأ في الاتصال بالخادم: ' + err;
+      }
+    }
+
+    async function fetchLogs() {
+      const res = await fetch('/__audit/logs');
+      allLogs = await res.json();
+      renderLogs();
+    }
+
+    function clearView() {
+      allLogs = [];
+      renderLogs();
+    }
+
+    function renderLogs() {
+      const q = document.getElementById('filterInput').value.trim().toLowerCase();
+      const box = document.getElementById('logsContainer');
+      const filtered = !q ? allLogs : allLogs.filter(item =>
+        JSON.stringify(item).toLowerCase().includes(q)
+      );
+
+      if (!filtered.length) {
+        box.innerHTML = '<div class="muted">لا توجد سجلات مطابقة حتى الآن.</div>';
+        return;
+      }
+
+      box.innerHTML = filtered.slice(0, 50).map(item => {
+        const mockVal = item.geo_summary?.mock_location;
+        const mockBadge = mockVal === true
+          ? '<span class="tag warn">mock_location: true</span>'
+          : '<span class="tag ok">mock_location: ' + String(mockVal) + '</span>';
+        const modBadge = item.modified
+          ? '<span class="tag mod">modified</span>'
+          : '';
+        return `
+          <div class="log-item">
+            <div>
+              <strong>${item.method}</strong> <code>${item.path}</code>
+              ${mockBadge}${modBadge}
+              <span class="muted"> | الحالة: ${item.upstream_status} | ${item.timestamp}</span>
+            </div>
+            <pre>${JSON.stringify({ modified: item.modified, geo_summary: item.geo_summary, body: item.body_preview, upstream_response: item.upstream_response }, null, 2)}</pre>
+          </div>
         `;
-      }
-
-      const logsBody = document.getElementById("logs_table");
-      logsBody.innerHTML = "";
-      for (const item of data.logs) {
-        logsBody.innerHTML += `
-          <tr>
-            <td>${item.time}</td>
-            <td><code>${item.path}</code></td>
-            <td><code>${JSON.stringify(item.payload)}</code></td>
-            <td>${item.result}</td>
-          </tr>
-        `;
-      }
+      }).join('');
     }
 
-    async function saveSettings() {
-      const body = {
-        raw_key: document.getElementById("raw_key").value,
-        auto_build_key: document.getElementById("auto_build_key").value === "true",
-        use_sha256_key: document.getElementById("use_sha256_key").value === "true",
-        bypass_validation: document.getElementById("bypass_validation").value === "true",
-        prefix_bytes: parseInt(document.getElementById("prefix_bytes").value || "32", 10),
-        default_lat: parseFloat(document.getElementById("default_lat").value),
-        default_lng: parseFloat(document.getElementById("default_lng").value),
-        default_location_name: document.getElementById("default_location_name").value,
-        default_status: document.getElementById("default_status").value === "true",
-        default_message: document.getElementById("default_message").value
-      };
-      await fetch("/api/admin/settings", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body)
-      });
-      showToast("تم حفظ الإعدادات");
-      loadState();
-    }
-
-    async function saveCode() {
-      const body = {
-        code: document.getElementById("code_input").value.trim(),
-        lat: parseFloat(document.getElementById("code_lat").value),
-        lng: parseFloat(document.getElementById("code_lng").value),
-        location_name: document.getElementById("code_location_name").value,
-        active: document.getElementById("code_active").value === "true",
-        message: document.getElementById("code_message").value
-      };
-      const res = await fetch("/api/admin/codes", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body)
-      });
-      if (res.ok) {
-        showToast("تم حفظ الكود");
-        loadState();
-      }
-    }
-
-    async function deleteCode(code) {
-      await fetch(`/api/admin/codes/${encodeURIComponent(code)}`, { method: "DELETE" });
-      showToast("تم حذف الكود");
-      loadState();
-    }
-
-    async function clearLogs() {
-      await fetch("/api/admin/clear-logs", { method: "POST" });
-      showToast("تم مسح السجل");
-      loadState();
-    }
-
-    async function runEncryptTest() {
-      const sample = {
-        location_name: document.getElementById("code_location_name").value || "Riyadh",
-        lat: parseFloat(document.getElementById("code_lat").value) || 24.7136,
-        lng: parseFloat(document.getElementById("code_lng").value) || 46.6753,
-        message: document.getElementById("code_message").value || "Verified",
-        status: true,
-        valid: true
-      };
-      const res = await fetch("/api/admin/test-encrypt", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(sample)
-      });
-      const out = await res.json();
-      document.getElementById("test_output").textContent = JSON.stringify(out, null, 2);
-    }
-
-    loadState();
+    fetchLogs();
+    setInterval(fetchLogs, 3000);
   </script>
 </body>
 </html>
 """
 
 
-@app.get("/admin", response_class=HTMLResponse)
-def admin_dashboard():
-  return ADMIN_HTML
+@app.head("/")
+async def dashboard_head() -> Response:
+    return Response(status_code=200)
 
 
-@app.get("/health")
-def health():
-  return JSONResponse({"ok": True, "admin": "/admin"})
+@app.get("/", response_class=HTMLResponse)
+async def dashboard() -> HTMLResponse:
+    rendered = (
+        HTML_DASHBOARD
+        .replace("{{LAT}}", str(TARGET_LAT) if TARGET_LAT is not None else "غير مضبوط")
+        .replace("{{LON}}", str(TARGET_LON) if TARGET_LON is not None else "غير مضبوط")
+        .replace("{{MOCK}}", str(TARGET_MOCK) if TARGET_MOCK is not None else "غير مضبوط")
+    )
+    return HTMLResponse(content=rendered)
+
+
+@app.get("/__audit/logs")
+async def get_audit_logs() -> JSONResponse:
+    with STATE_LOCK:
+        return JSONResponse(list(AUDIT_LOGS))
+
+
+@app.post("/__audit/profile")
+async def upsert_remittance_profile(request: Request) -> JSONResponse:
+    try:
+        data = await request.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "Invalid JSON"}, status_code=400)
+
+    ref_no = str(data.get("remittance_no") or "").strip()
+    if not ref_no:
+        return JSONResponse({"ok": False, "error": "remittance_no is required"}, status_code=400)
+
+    try:
+        lat = float(data.get("latitude", TARGET_LAT if TARGET_LAT is not None else DEFAULT_LAT))
+        lon = float(data.get("longitude", TARGET_LON if TARGET_LON is not None else DEFAULT_LON))
+    except Exception:
+        return JSONResponse({"ok": False, "error": "Invalid latitude or longitude"}, status_code=400)
+
+    recipient_allowed = _parse_optional_bool(data.get("recipient_allowed"))
+    location_consent = _parse_optional_bool(data.get("location_consent"))
+    mock_location = bool(data.get("mock_location", False))
+
+    profile: dict[str, Any] = {
+        "latitude": lat,
+        "longitude": lon,
+        "mock_location": mock_location,
+        "location_consent": location_consent,
+        "recipient_allowed": recipient_allowed,
+        "purpose": "receive_network_remittance",
+    }
+    if location_consent is not None:
+        profile["consent_status"] = "granted" if location_consent else "denied"
+    if recipient_allowed is not None:
+        profile["recipient_consent_status"] = "authorized" if recipient_allowed else "unauthorized"
+
+    with STATE_LOCK:
+        REMITTANCE_PROFILES[ref_no] = profile
+
+    return JSONResponse({"ok": True, "remittance_no": ref_no, "profile": profile})
+
+
+@app.post("/__audit/send")
+async def send_from_dashboard(request: Request) -> JSONResponse:
+    try:
+        payload = await request.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "Invalid JSON payload"}, status_code=400)
+
+    target_endpoint = str(payload.get("target_path") or "/api/remittance/receive").strip()
+    if not target_endpoint.startswith("/"):
+        target_endpoint = "/" + target_endpoint
+
+    method = str(payload.get("method") or "POST").upper()
+    if method not in ("POST", "PUT", "PATCH", "GET"):
+        method = "POST"
+
+    ref_no = str(payload.get("remittance_no") or "").strip()
+    with STATE_LOCK:
+        saved_profile = dict(REMITTANCE_PROFILES[ref_no]) if ref_no and ref_no in REMITTANCE_PROFILES else None
+
+    lat_val = payload.get("latitude", saved_profile.get("latitude") if saved_profile else TARGET_LAT)
+    lon_val = payload.get("longitude", saved_profile.get("longitude") if saved_profile else TARGET_LON)
+    mock_val = bool(payload.get("mock_location", saved_profile.get("mock_location", False) if saved_profile else False))
+
+    recipient_allowed = _parse_optional_bool(payload.get("recipient_allowed"))
+    if recipient_allowed is None and saved_profile is not None:
+        recipient_allowed = _parse_optional_bool(saved_profile.get("recipient_allowed"))
+
+    location_consent = _parse_optional_bool(payload.get("location_consent"))
+    if location_consent is None and saved_profile is not None:
+        location_consent = _parse_optional_bool(saved_profile.get("location_consent"))
+
+    try:
+        lat_num: float | None = float(lat_val) if lat_val not in (None, "") else None
+    except Exception:
+        lat_num = TARGET_LAT
+
+    try:
+        lon_num: float | None = float(lon_val) if lon_val not in (None, "") else None
+    except Exception:
+        lon_num = TARGET_LON
+
+    body_dict: dict[str, Any] = {
+        "remittance_no": ref_no,
+        "latitude": lat_num,
+        "longitude": lon_num,
+        "mock_location": mock_val,
+    }
+
+    if location_consent is not None:
+        body_dict[CONSENT_FIELD] = location_consent
+        body_dict["consent_status"] = "granted" if location_consent else "denied"
+    if recipient_allowed is not None:
+        body_dict["recipient_allowed"] = recipient_allowed
+        body_dict["recipient_consent_status"] = "authorized" if recipient_allowed else "unauthorized"
+
+    raw_body = json.dumps(body_dict, ensure_ascii=False).encode("utf-8")
+    forwarded_body, geo_summary, modified = apply_location_and_consent(
+        raw_body,
+        lat_num,
+        lon_num,
+        mock_val,
+        location_consent,
+        recipient_allowed,
+        CONSENT_FIELD,
+    )
+    geo_summary["matched_remittance_no"] = ref_no or None
+
+    target_url = f"{UPSTREAM_BASE}{target_endpoint}"
+    req_headers = {
+        "Content-Type": "application/json; charset=utf-8",
+        "Accept": "application/json, text/plain, */*",
+        "Host": "qtbshilin.com:9090",
+        "Content-Length": str(len(forwarded_body)),
+    }
+    if recipient_allowed is not None:
+        req_headers[DEFAULT_RECIPIENT_HEADER] = "authorized" if recipient_allowed else "unauthorized"
+    if location_consent is not None and CONSENT_HEADER:
+        req_headers[CONSENT_HEADER] = "granted" if location_consent else "denied"
+    if ref_no:
+        req_headers["X-Remittance-No"] = ref_no
+
+    req = urllib.request.Request(
+        target_url,
+        data=forwarded_body if method != "GET" else None,
+        headers=req_headers,
+        method=method,
+    )
+
+    try:
+        with urllib.request.urlopen(req, context=SSL_CTX, timeout=20) as resp:
+            resp_bytes = resp.read()
+            status_code = resp.status
+    except urllib.error.HTTPError as e:
+        resp_bytes = e.read()
+        status_code = e.code
+    except Exception as e:
+        err_text = f"Upstream error: {e}"
+        entry = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "source": "dashboard_manual_send",
+            "method": method,
+            "path": target_endpoint,
+            "upstream_status": 502,
+            "modified": modified,
+            "geo_summary": geo_summary,
+            "headers": sanitize_headers(req_headers),
+            "body_preview": forwarded_body[:800].decode("utf-8", errors="replace"),
+            "upstream_response": err_text,
+        }
+        with STATE_LOCK:
+            AUDIT_LOGS.insert(0, entry)
+            if len(AUDIT_LOGS) > MAX_LOGS:
+                del AUDIT_LOGS[MAX_LOGS:]
+        return JSONResponse({"ok": False, "status": 502, "error": err_text, "entry": entry}, status_code=502)
+
+    resp_text = resp_bytes.decode("utf-8", errors="replace")
+    entry = {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "source": "dashboard_manual_send",
+        "method": method,
+        "path": target_endpoint,
+        "upstream_status": status_code,
+        "modified": modified,
+        "geo_summary": geo_summary,
+        "headers": sanitize_headers(req_headers),
+        "body_preview": forwarded_body[:800].decode("utf-8", errors="replace"),
+        "upstream_response": resp_text[:800],
+    }
+    with STATE_LOCK:
+        AUDIT_LOGS.insert(0, entry)
+        if len(AUDIT_LOGS) > MAX_LOGS:
+            del AUDIT_LOGS[MAX_LOGS:]
+
+    return JSONResponse({"ok": True, "status": status_code, "response": resp_text, "entry": entry})
+
+
+@app.api_route("/{full_path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"])
+async def audit_and_forward(full_path: str, request: Request) -> Response:
+    raw_body = await request.body()
+    query_str = request.url.query
+    target_path = f"/{full_path}" + (f"?{query_str}" if query_str else "")
+    target_url = f"{UPSTREAM_BASE}{target_path}"
+
+    raw_text_for_match = raw_body.decode("utf-8", errors="ignore") + " " + query_str
+    parsed_for_match: Any = None
+    try:
+        if raw_body:
+            parsed_for_match = json.loads(raw_body.decode("utf-8"))
+    except Exception:
+        parsed_for_match = None
+
+    matched_ref, matched_profile = match_remittance_profile(raw_text_for_match, parsed_for_match)
+
+    effective_lat = matched_profile.get("latitude", TARGET_LAT) if matched_profile else TARGET_LAT
+    effective_lon = matched_profile.get("longitude", TARGET_LON) if matched_profile else TARGET_LON
+    effective_mock = matched_profile.get("mock_location", TARGET_MOCK) if matched_profile else TARGET_MOCK
+
+    recipient_allowed = (
+        _parse_optional_bool(matched_profile.get("recipient_allowed"))
+        if matched_profile is not None
+        else RECIPIENT_ALLOWED_DEFAULT
+    )
+    location_consent = (
+        _parse_optional_bool(matched_profile.get("location_consent"))
+        if matched_profile is not None
+        else CONSENT_GRANTED
+    )
+
+    forwarded_body, geo_summary, modified = apply_location_and_consent(
+        raw_body,
+        effective_lat,
+        effective_lon,
+        effective_mock,
+        location_consent,
+        recipient_allowed,
+        CONSENT_FIELD,
+    )
+    geo_summary["matched_remittance_no"] = matched_ref
+
+    headers = {}
+    for k, v in request.headers.items():
+        kl = k.lower()
+        if kl in ("host", "content-length", "connection", "transfer-encoding"):
+            continue
+        headers[k] = v
+    headers["Host"] = "qtbshilin.com:9090"
+
+    if recipient_allowed is not None:
+        headers[DEFAULT_RECIPIENT_HEADER] = "authorized" if recipient_allowed else "unauthorized"
+    if location_consent is not None and CONSENT_HEADER:
+        headers[CONSENT_HEADER] = "granted" if location_consent else "denied"
+    if matched_ref:
+        headers["X-Remittance-No"] = matched_ref
+    if modified:
+        headers["Content-Length"] = str(len(forwarded_body))
+
+    req = urllib.request.Request(
+        target_url,
+        data=forwarded_body if request.method not in ("GET", "HEAD") else None,
+        headers=headers,
+        method=request.method,
+    )
+
+    try:
+        with urllib.request.urlopen(req, context=SSL_CTX, timeout=20) as resp:
+            resp_bytes = resp.read()
+            status_code = resp.status
+            resp_headers = {
+                k: v for k, v in resp.getheaders()
+                if k.lower() not in ("transfer-encoding", "connection", "content-encoding")
+            }
+    except urllib.error.HTTPError as e:
+        resp_bytes = e.read()
+        status_code = e.code
+        resp_headers = {}
+    except Exception as e:
+        err_msg = f"Upstream error: {e}".encode("utf-8")
+        with STATE_LOCK:
+            AUDIT_LOGS.insert(0, {
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "method": request.method,
+                "path": target_path,
+                "upstream_status": 502,
+                "modified": modified,
+                "geo_summary": geo_summary,
+                "headers": sanitize_headers(dict(request.headers)),
+                "body_preview": forwarded_body[:600].decode("utf-8", errors="replace"),
+            })
+            if len(AUDIT_LOGS) > MAX_LOGS:
+                del AUDIT_LOGS[MAX_LOGS:]
+        return Response(content=err_msg, status_code=502)
+
+    with STATE_LOCK:
+        AUDIT_LOGS.insert(0, {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "method": request.method,
+            "path": target_path,
+            "upstream_status": status_code,
+            "modified": modified,
+            "geo_summary": geo_summary,
+            "headers": sanitize_headers(dict(request.headers)),
+            "body_preview": forwarded_body[:600].decode("utf-8", errors="replace"),
+        })
+        if len(AUDIT_LOGS) > MAX_LOGS:
+            del AUDIT_LOGS[MAX_LOGS:]
+
+    return Response(content=resp_bytes, status_code=status_code, headers=resp_headers)
+
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", 8765))
+    uvicorn.run(app, host="0.0.0.0", port=port)
