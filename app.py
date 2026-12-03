@@ -3,7 +3,7 @@ import hashlib
 import json
 import os
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 
 from cryptography.hazmat.primitives import padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
@@ -11,7 +11,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel
 
-app = FastAPI(title="SSHG Server & Admin", version="1.0.0")
+app = FastAPI(title="SSHG Server & Admin", version="1.1.0")
 
 # ==========================================
 # إعدادات التشفير والحالة داخل الذاكرة
@@ -37,18 +37,18 @@ SERVER_STATE: Dict[str, Any] = {
     "default_lat": 24.7136,
     "default_lng": 46.6753,
     "default_status": True,
+    "default_location_name": "Riyadh",
     "default_message": "Verified",
     "prefix_bytes": 32,
-    # قاموس الأكواد / الأرقام المالية وإحداثياتها الخاصة
     "codes": {
         "504238": {
             "active": True,
             "lat": 24.7136,
             "lng": 46.6753,
+            "location_name": "Riyadh",
             "message": "Verified",
         }
     },
-    # سجل آخر 100 طلب وصل إلى الخادم
     "logs": [],
 }
 
@@ -75,7 +75,7 @@ def encrypt_payload(data: dict) -> str:
   )
   raw_json = json.dumps(data, ensure_ascii=False).encode("utf-8")
 
-  # PKCS7 padding لمضاعفات 16 بايت (128 بت)
+  # PKCS7 padding ليكون الطول من مضاعفات 16 بايت (128 بت)
   padder = padding.PKCS7(128).padder()
   padded_data = padder.update(raw_json) + padder.finalize()
 
@@ -90,7 +90,7 @@ def encrypt_payload(data: dict) -> str:
 
 
 # ==========================================
-# نماذج البيانات لـ API ولوحة التحكم
+# نماذج البيانات
 # ==========================================
 class VerifyRequest(BaseModel):
   code: Optional[str] = None
@@ -99,6 +99,7 @@ class VerifyRequest(BaseModel):
   lng: Optional[float] = None
   latitude: Optional[float] = None
   longitude: Optional[float] = None
+  location_name: Optional[str] = None
 
 
 class CodeEntry(BaseModel):
@@ -106,6 +107,7 @@ class CodeEntry(BaseModel):
   active: bool = True
   lat: float = 24.7136
   lng: float = 46.6753
+  location_name: str = "Riyadh"
   message: str = "Verified"
 
 
@@ -115,12 +117,13 @@ class SettingsUpdate(BaseModel):
   default_lat: Optional[float] = None
   default_lng: Optional[float] = None
   default_status: Optional[bool] = None
+  default_location_name: Optional[str] = None
   default_message: Optional[str] = None
   prefix_bytes: Optional[int] = None
 
 
 # ==========================================
-# نقاط نهاية التطبيق (Verify / Check / Activate)
+# نقاط نهاية التطبيق
 # ==========================================
 @app.post("/verify")
 @app.post("/check")
@@ -130,7 +133,7 @@ async def verify_endpoint(req: VerifyRequest, request: Request):
   code_cfg = SERVER_STATE["codes"].get(code_val)
 
   is_active = code_cfg["active"] if code_cfg else SERVER_STATE["default_status"]
-  lat = (
+  lat = float(
       req.lat
       if req.lat is not None
       else (
@@ -139,7 +142,7 @@ async def verify_endpoint(req: VerifyRequest, request: Request):
           else (code_cfg["lat"] if code_cfg else SERVER_STATE["default_lat"])
       )
   )
-  lng = (
+  lng = float(
       req.lng
       if req.lng is not None
       else (
@@ -148,30 +151,38 @@ async def verify_endpoint(req: VerifyRequest, request: Request):
           else (code_cfg["lng"] if code_cfg else SERVER_STATE["default_lng"])
       )
   )
+  loc_name = (
+      req.location_name
+      if req.location_name
+      else (
+          code_cfg.get("location_name")
+          if code_cfg
+          else SERVER_STATE["default_location_name"]
+      )
+  )
   msg = (
       code_cfg["message"] if code_cfg else SERVER_STATE["default_message"]
   )
 
-  response_obj = {
-      "status": is_active,
-      "success": is_active,
-      "valid": is_active,
-      "code": code_val,
-      "latitude": lat,
-      "longitude": lng,
+  inner_payload = {
+      "location_name": loc_name or "Custom Location",
       "lat": lat,
       "lng": lng,
       "message": msg,
   }
 
-  encrypted_b64 = encrypt_payload(response_obj)
+  encrypted_b64 = encrypt_payload(inner_payload)
   record_log(
       "POST",
       request.url.path,
       req.model_dump(),
-      f"code={code_val}, active={is_active}, lat={lat}, lng={lng}",
+      f"code={code_val}, active={is_active}, lat={lat}, lng={lng}, loc={loc_name}",
   )
-  return encrypted_b64
+
+  return {
+      "success": bool(is_active),
+      "data": encrypted_b64,
+  }
 
 
 # ==========================================
@@ -179,17 +190,7 @@ async def verify_endpoint(req: VerifyRequest, request: Request):
 # ==========================================
 @app.get("/api/admin/state")
 def get_admin_state():
-  return {
-      "raw_key": SERVER_STATE["raw_key"],
-      "use_sha256_key": SERVER_STATE["use_sha256_key"],
-      "default_lat": SERVER_STATE["default_lat"],
-      "default_lng": SERVER_STATE["default_lng"],
-      "default_status": SERVER_STATE["default_status"],
-      "default_message": SERVER_STATE["default_message"],
-      "prefix_bytes": SERVER_STATE["prefix_bytes"],
-      "codes": SERVER_STATE["codes"],
-      "logs": SERVER_STATE["logs"],
-  }
+  return SERVER_STATE
 
 
 @app.post("/api/admin/settings")
@@ -204,6 +205,8 @@ def update_settings(cfg: SettingsUpdate):
     SERVER_STATE["default_lng"] = cfg.default_lng
   if cfg.default_status is not None:
     SERVER_STATE["default_status"] = cfg.default_status
+  if cfg.default_location_name is not None:
+    SERVER_STATE["default_location_name"] = cfg.default_location_name
   if cfg.default_message is not None:
     SERVER_STATE["default_message"] = cfg.default_message
   if cfg.prefix_bytes is not None:
@@ -221,6 +224,7 @@ def upsert_code(entry: CodeEntry):
       "active": entry.active,
       "lat": entry.lat,
       "lng": entry.lng,
+      "location_name": entry.location_name,
       "message": entry.message,
   }
   record_log("POST", "/api/admin/codes", entry.model_dump(), f"Saved code {key}")
@@ -249,7 +253,7 @@ def test_encrypt(payload: Dict[str, Any]):
   iv = after_prefix[:16]
   ct = after_prefix[16:]
   return {
-      "base64": b64,
+      "outer_preview": {"success": True, "data": b64},
       "total_decoded_bytes": len(raw),
       "iv_bytes": len(iv),
       "ciphertext_bytes": len(ct),
@@ -269,10 +273,10 @@ ADMIN_HTML = """<!DOCTYPE html>
   <style>
     * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
     body { margin: 0; background: #0f172a; color: #e2e8f0; padding: 20px; }
-    .container { max-width: 1100px; margin: auto; }
+    .container { max-width: 1120px; margin: auto; }
     .header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 20px; border-bottom: 1px solid #334155; padding-bottom: 12px; }
     .badge { background: #1e293b; border: 1px solid #38bdf8; color: #7dd3fc; padding: 6px 12px; border-radius: 8px; font-size: 13px; }
-    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; margin-bottom: 20px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(330px, 1fr)); gap: 16px; margin-bottom: 20px; }
     .card { background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 16px; }
     h2 { margin: 0 0 12px 0; font-size: 18px; color: #38bdf8; }
     label { display: block; font-size: 13px; color: #94a3b8; margin-top: 10px; margin-bottom: 4px; }
@@ -301,7 +305,7 @@ ADMIN_HTML = """<!DOCTYPE html>
         <h1 style="margin:0;font-size:22px;">لوحة إدارة الخادم — SSHG</h1>
         <div style="font-size:13px;color:#94a3b8;">إدارة التشفير، الأكواد المالية، الإحداثيات، وسجل الطلبات</div>
       </div>
-      <div class="badge" id="server-url">https://sshg.onrender.com/admin</div>
+      <div class="badge">https://sshg.onrender.com/admin</div>
     </div>
 
     <div class="grid">
@@ -337,17 +341,20 @@ ADMIN_HTML = """<!DOCTYPE html>
 
         <div class="row">
           <div>
-            <label>الحالة الافتراضية (Status)</label>
-            <select id="default_status">
-              <option value="true">مفعل (true)</option>
-              <option value="false">معطل (false)</option>
-            </select>
+            <label>اسم الموقع الافتراضي (location_name)</label>
+            <input id="default_location_name" type="text" />
           </div>
           <div>
-            <label>الرسالة الافتراضية (Message)</label>
+            <label>الرسالة الافتراضية (message)</label>
             <input id="default_message" type="text" />
           </div>
         </div>
+
+        <label>حالة النجاح الافتراضية (success)</label>
+        <select id="default_status">
+          <option value="true">مفعل (true)</option>
+          <option value="false">معطل (false)</option>
+        </select>
 
         <button onclick="saveSettings()">حفظ الإعدادات</button>
       </div>
@@ -370,17 +377,20 @@ ADMIN_HTML = """<!DOCTYPE html>
 
         <div class="row">
           <div>
+            <label>اسم الموقع (location_name)</label>
+            <input id="code_location_name" type="text" value="Riyadh" />
+          </div>
+          <div>
             <label>الحالة</label>
             <select id="code_active">
               <option value="true">نشط (true)</option>
               <option value="false">غير نشط (false)</option>
             </select>
           </div>
-          <div>
-            <label>الرسالة</label>
-            <input id="code_message" type="text" value="Verified" />
-          </div>
         </div>
+
+        <label>الرسالة (message)</label>
+        <input id="code_message" type="text" value="Verified" />
 
         <button onclick="saveCode()">حفظ الكود</button>
 
@@ -398,6 +408,7 @@ ADMIN_HTML = """<!DOCTYPE html>
             <th>الكود</th>
             <th>الحالة</th>
             <th>الإحداثيات (Lat, Lng)</th>
+            <th>اسم الموقع</th>
             <th>الرسالة</th>
             <th>إجراء</th>
           </tr>
@@ -447,6 +458,7 @@ ADMIN_HTML = """<!DOCTYPE html>
       document.getElementById("prefix_bytes").value = data.prefix_bytes;
       document.getElementById("default_lat").value = data.default_lat;
       document.getElementById("default_lng").value = data.default_lng;
+      document.getElementById("default_location_name").value = data.default_location_name || "Riyadh";
       document.getElementById("default_status").value = String(data.default_status);
       document.getElementById("default_message").value = data.default_message;
 
@@ -458,6 +470,7 @@ ADMIN_HTML = """<!DOCTYPE html>
             <td><strong>${code}</strong></td>
             <td class="${info.active ? 'pill-ok' : 'pill-off'}">${info.active ? 'نشط' : 'معطل'}</td>
             <td>${info.lat}, ${info.lng}</td>
+            <td>${info.location_name || '-'}</td>
             <td>${info.message}</td>
             <td><button class="danger" style="margin:0;padding:5px 10px;" onclick="deleteCode('${code}')">حذف</button></td>
           </tr>
@@ -485,6 +498,7 @@ ADMIN_HTML = """<!DOCTYPE html>
         prefix_bytes: parseInt(document.getElementById("prefix_bytes").value || "32", 10),
         default_lat: parseFloat(document.getElementById("default_lat").value),
         default_lng: parseFloat(document.getElementById("default_lng").value),
+        default_location_name: document.getElementById("default_location_name").value,
         default_status: document.getElementById("default_status").value === "true",
         default_message: document.getElementById("default_message").value
       };
@@ -502,6 +516,7 @@ ADMIN_HTML = """<!DOCTYPE html>
         code: document.getElementById("code_input").value.trim(),
         lat: parseFloat(document.getElementById("code_lat").value),
         lng: parseFloat(document.getElementById("code_lng").value),
+        location_name: document.getElementById("code_location_name").value,
         active: document.getElementById("code_active").value === "true",
         message: document.getElementById("code_message").value
       };
@@ -530,13 +545,10 @@ ADMIN_HTML = """<!DOCTYPE html>
 
     async function runEncryptTest() {
       const sample = {
-        status: true,
-        success: true,
-        valid: true,
-        code: document.getElementById("code_input").value.trim() || "504238",
-        latitude: parseFloat(document.getElementById("default_lat").value) || 24.7136,
-        longitude: parseFloat(document.getElementById("default_lng").value) || 46.6753,
-        message: document.getElementById("default_message").value || "Verified"
+        location_name: document.getElementById("code_location_name").value || "Riyadh",
+        lat: parseFloat(document.getElementById("code_lat").value) || 24.7136,
+        lng: parseFloat(document.getElementById("code_lng").value) || 46.6753,
+        message: document.getElementById("code_message").value || "Verified"
       };
       const res = await fetch("/api/admin/test-encrypt", {
         method: "POST",
