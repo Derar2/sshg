@@ -91,7 +91,7 @@ class DecryptTestRequest(BaseModel):
 def build_encryption_key(financial_number: str) -> str:
   reversed_num = (financial_number or "")[::-1]
   while len(reversed_num) < 32:
-    reversed_num += "hahahah"
+    reversed_num = "hahahah" + reversed_num
   return reversed_num[:64]
 
 
@@ -130,7 +130,6 @@ def encrypt_remit_data(payload: dict, financial_number: str) -> str:
   nonce_16 = _ascii_nonce_16()
   enc_16 = b""
 
-  # محاولة إيجاد (nonce_16, enc_16) ضمن نطاق ASCII الآمن مع ذيل PKCS7 صحيح
   for _ in range(5000):
     cand_nonce = _ascii_nonce_16()
     cipher = Cipher(algorithms.AES(key_bytes), modes.CTR(cand_nonce))
