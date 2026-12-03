@@ -11,21 +11,27 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel
 
-app = FastAPI(title="SSHG Server & Admin", version="1.2.0")
+app = FastAPI(title="SSHG Server & Admin", version="1.3.0")
 
-# ==========================================
-# إعدادات التشفير والحالة داخل الذاكرة
-# ==========================================
-DEFAULT_RAW_KEY = os.getenv(
-    "RAW_KEY", "REPLACE_WITH_KEY_FROM_BUILD_ENCRYPTION_KEY"
-)
-USE_SHA256_KEY = os.getenv("USE_SHA256_KEY", "true").lower() == "true"
+DEFAULT_RAW_KEY = os.getenv("RAW_KEY", "Riyadh")
+USE_SHA256_KEY = os.getenv("USE_SHA256_KEY", "false").lower() == "true"
 
 
-def derive_aes_key(raw_key: str, use_sha256: bool = True) -> bytes:
+def build_encryption_key_like_app(seed: str) -> str:
+  """يحاكي _buildEncryptionKey (0x32cf0c): عكس النص + بادئة 'hahahah' حتى >= 32 + أول 64 حرفاً."""
+  s = str(seed or "")[::-1]
+  while len(s) < 32:
+    s = "hahahah" + s
+  return s[:64]
+
+
+def derive_aes_key(
+    raw_key: str, use_sha256: bool = False, auto_build_key: bool = True
+) -> bytes:
+  key_str = build_encryption_key_like_app(raw_key) if auto_build_key else raw_key
   if use_sha256:
-    return hashlib.sha256(raw_key.encode("utf-8")).digest()
-  key_bytes = raw_key.encode("utf-8")
+    return hashlib.sha256(key_str.encode("utf-8")).digest()
+  key_bytes = key_str.encode("utf-8")
   if len(key_bytes) < 32:
     key_bytes = key_bytes.ljust(32, b"\x00")
   return key_bytes[:32]
@@ -34,6 +40,7 @@ def derive_aes_key(raw_key: str, use_sha256: bool = True) -> bytes:
 SERVER_STATE: Dict[str, Any] = {
     "raw_key": DEFAULT_RAW_KEY,
     "use_sha256_key": USE_SHA256_KEY,
+    "auto_build_key": True,
     "bypass_validation": True,
     "default_lat": 24.7136,
     "default_lng": 46.6753,
@@ -70,15 +77,17 @@ def record_log(
   SERVER_STATE["logs"] = SERVER_STATE["logs"][:100]
 
 
-def encrypt_payload(data: dict) -> str:
+def encrypt_payload(data: dict, key_seed: Optional[str] = None) -> str:
+  seed = key_seed if key_seed is not None else SERVER_STATE["raw_key"]
   aes_key = derive_aes_key(
-      SERVER_STATE["raw_key"], SERVER_STATE["use_sha256_key"]
+      seed,
+      use_sha256=SERVER_STATE["use_sha256_key"],
+      auto_build_key=SERVER_STATE["auto_build_key"],
   )
   raw_json = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode(
       "utf-8"
   )
 
-  # PKCS7 padding لمضاعفات 16 بايت (128 بت)
   padder = padding.PKCS7(128).padder()
   padded_data = padder.update(raw_json) + padder.finalize()
 
@@ -92,9 +101,6 @@ def encrypt_payload(data: dict) -> str:
   return base64.b64encode(full_blob).decode("ascii")
 
 
-# ==========================================
-# نماذج البيانات
-# ==========================================
 class CodeEntry(BaseModel):
   code: str
   active: bool = True
@@ -107,6 +113,7 @@ class CodeEntry(BaseModel):
 class SettingsUpdate(BaseModel):
   raw_key: Optional[str] = None
   use_sha256_key: Optional[bool] = None
+  auto_build_key: Optional[bool] = None
   bypass_validation: Optional[bool] = None
   default_lat: Optional[float] = None
   default_lng: Optional[float] = None
@@ -141,9 +148,6 @@ def _extract_float(body: Dict[str, Any], keys: tuple, fallback: float) -> float:
   return float(fallback)
 
 
-# ==========================================
-# نقاط نهاية التطبيق
-# ==========================================
 @app.post("/verify")
 @app.post("/check")
 @app.post("/activate")
@@ -185,7 +189,7 @@ async def verify_endpoint(request: Request):
 
   lat = _extract_float(body, ("lat", "latitude"), base_lat)
   lng = _extract_float(body, ("lng", "longitude"), base_lng)
-  loc_name = str(body.get("location_name") or base_loc or "Custom Location")
+  loc_name = str(body.get("location_name") or base_loc or "Riyadh")
   msg = str(body.get("message") or base_msg or "Verified")
 
   inner_payload = {
@@ -197,12 +201,12 @@ async def verify_endpoint(request: Request):
       "valid": is_active,
   }
 
-  encrypted_b64 = encrypt_payload(inner_payload)
+  encrypted_b64 = encrypt_payload(inner_payload, key_seed=SERVER_STATE["raw_key"])
   record_log(
       "POST",
       request.url.path,
       body,
-      f"code={code_val}, active={is_active}, bypass={SERVER_STATE['bypass_validation']}, lat={lat}, lng={lng}",
+      f"code={code_val}, active={is_active}, loc={loc_name}, lat={lat}, lng={lng}",
   )
 
   return {
@@ -211,12 +215,10 @@ async def verify_endpoint(request: Request):
   }
 
 
-# ==========================================
-# واجهات إدارة الخادم لـ /admin
-# ==========================================
 @app.get("/api/admin/state")
 def get_admin_state():
-  return SERVER_STATE
+  computed_key = build_encryption_key_like_app(SERVER_STATE["raw_key"])
+  return {**SERVER_STATE, "computed_key_preview": computed_key}
 
 
 @app.post("/api/admin/settings")
@@ -225,6 +227,8 @@ def update_settings(cfg: SettingsUpdate):
     SERVER_STATE["raw_key"] = cfg.raw_key
   if cfg.use_sha256_key is not None:
     SERVER_STATE["use_sha256_key"] = cfg.use_sha256_key
+  if cfg.auto_build_key is not None:
+    SERVER_STATE["auto_build_key"] = cfg.auto_build_key
   if cfg.bypass_validation is not None:
     SERVER_STATE["bypass_validation"] = cfg.bypass_validation
   if cfg.default_lat is not None:
@@ -275,12 +279,13 @@ def clear_logs():
 
 @app.post("/api/admin/test-encrypt")
 def test_encrypt(payload: Dict[str, Any]):
-  b64 = encrypt_payload(payload)
+  b64 = encrypt_payload(payload, key_seed=SERVER_STATE["raw_key"])
   raw = base64.b64decode(b64)
   after_prefix = raw[int(SERVER_STATE["prefix_bytes"]) :]
   iv = after_prefix[:16]
   ct = after_prefix[16:]
   return {
+      "computed_key": build_encryption_key_like_app(SERVER_STATE["raw_key"]),
       "outer_preview": {"success": True, "data": b64},
       "total_decoded_bytes": len(raw),
       "iv_bytes": len(iv),
@@ -289,9 +294,6 @@ def test_encrypt(payload: Dict[str, Any]):
   }
 
 
-# ==========================================
-# لوحة التحكم /admin
-# ==========================================
 ADMIN_HTML = """<!DOCTYPE html>
 <html lang="ar" dir="rtl">
 <head>
@@ -339,20 +341,37 @@ ADMIN_HTML = """<!DOCTYPE html>
     <div class="grid">
       <div class="card">
         <h2>إعدادات التشفير والافتراضيات</h2>
-        <label>المفتاح الخام (RAW_KEY)</label>
+        <label>المفتاح / المدخل الأساسي (RAW_KEY)</label>
         <input id="raw_key" type="text" />
 
         <div class="row">
           <div>
-            <label>اشتقاق SHA-256 (32 بايت)</label>
-            <select id="use_sha256_key">
-              <option value="true">نعم (SHA-256)</option>
-              <option value="false">لا (مباشر 32 بايت)</option>
+            <label>تطبيق منطق _buildEncryptionKey</label>
+            <select id="auto_build_key">
+              <option value="true">نعم (عكس + hahahah + 64)</option>
+              <option value="false">لا (استخدام RAW_KEY كما هو)</option>
             </select>
           </div>
           <div>
+            <label>اشتقاق SHA-256</label>
+            <select id="use_sha256_key">
+              <option value="false">لا (مباشر 32 بايت)</option>
+              <option value="true">نعم (SHA-256)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="row">
+          <div>
             <label>حجم البادئة (Prefix Bytes)</label>
             <input id="prefix_bytes" type="number" min="0" max="256" />
+          </div>
+          <div>
+            <label>تجاوز التحقق لأي كود (Bypass)</label>
+            <select id="bypass_validation">
+              <option value="true">مفعل (قبول أي رقم مالي)</option>
+              <option value="false">معطل (حسب قائمة الأكواد)</option>
+            </select>
           </div>
         </div>
 
@@ -378,22 +397,11 @@ ADMIN_HTML = """<!DOCTYPE html>
           </div>
         </div>
 
-        <div class="row">
-          <div>
-            <label>تجاوز التحقق لأي كود (Bypass)</label>
-            <select id="bypass_validation">
-              <option value="true">مفعل (قبول أي رقم مالي)</option>
-              <option value="false">معطل (حسب قائمة الأكواد)</option>
-            </select>
-          </div>
-          <div>
-            <label>حالة النجاح الافتراضية (success)</label>
-            <select id="default_status">
-              <option value="true">مفعل (true)</option>
-              <option value="false">معطل (false)</option>
-            </select>
-          </div>
-        </div>
+        <label>حالة النجاح الافتراضية (success)</label>
+        <select id="default_status">
+          <option value="true">مفعل (true)</option>
+          <option value="false">معطل (false)</option>
+        </select>
 
         <button onclick="saveSettings()">حفظ الإعدادات</button>
       </div>
@@ -493,6 +501,7 @@ ADMIN_HTML = """<!DOCTYPE html>
       const data = await res.json();
 
       document.getElementById("raw_key").value = data.raw_key;
+      document.getElementById("auto_build_key").value = String(data.auto_build_key ?? true);
       document.getElementById("use_sha256_key").value = String(data.use_sha256_key);
       document.getElementById("bypass_validation").value = String(data.bypass_validation ?? true);
       document.getElementById("prefix_bytes").value = data.prefix_bytes;
@@ -534,6 +543,7 @@ ADMIN_HTML = """<!DOCTYPE html>
     async function saveSettings() {
       const body = {
         raw_key: document.getElementById("raw_key").value,
+        auto_build_key: document.getElementById("auto_build_key").value === "true",
         use_sha256_key: document.getElementById("use_sha256_key").value === "true",
         bypass_validation: document.getElementById("bypass_validation").value === "true",
         prefix_bytes: parseInt(document.getElementById("prefix_bytes").value || "32", 10),
