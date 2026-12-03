@@ -106,20 +106,27 @@ def _build_short_json(payload: dict) -> bytes:
   ).encode("utf-8")
 
 
+def _ascii_nonce_16() -> bytes:
+  # بايتات في نطاق 0x01..0x7f لتجنب أي تغيير عند مرورها عبر UTF-8 في Dart
+  return bytes((b & 0x7F) or 0x01 for b in os.urandom(16))
+
+
 def encrypt_remit_data(payload: dict, financial_number: str) -> str:
   key_str = build_encryption_key(financial_number)
   key_bytes = key_str.encode("utf-8")[:32]
-
-  # nonce بطول 16 بايت في البداية ليتوافق مع أول 16 بايت من IV في التطبيق
-  nonce_16 = os.urandom(16)
 
   plain_short = _build_short_json(payload)
   padder = padding.PKCS7(128).padder()
   padded_16 = padder.update(plain_short) + padder.finalize()
 
-  cipher = Cipher(algorithms.AES(key_bytes), modes.CTR(nonce_16))
-  encryptor = cipher.encryptor()
-  enc_16 = encryptor.update(padded_16) + encryptor.finalize()
+  while True:
+    nonce_16 = _ascii_nonce_16()
+    cipher = Cipher(algorithms.AES(key_bytes), modes.CTR(nonce_16))
+    encryptor = cipher.encryptor()
+    enc_16 = encryptor.update(padded_16) + encryptor.finalize()
+    # ضمان سلامة enc_16 أيضاً إذا مرّ عبر UTF-8
+    if all(0x01 <= b <= 0x7F for b in enc_16):
+      break
 
   raw_32 = nonce_16 + enc_16
   return base64.b64encode(raw_32).decode("utf-8")
