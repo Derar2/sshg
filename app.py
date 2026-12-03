@@ -142,60 +142,59 @@ def build_encryption_key(financial_number: str) -> str:
   return reversed_num[:64]
 
 
-def _build_short_json(payload: dict) -> bytes:
-  lat = round(float(payload["lat"]), 1)
-  lng = round(float(payload["lng"]), 1)
-  data = json.dumps({"a": lat, "b": lng}, separators=(",", ":")).encode("utf-8")
-  if len(data) <= 15:
-    return data
-  return json.dumps(
-      {"a": int(round(lat)), "b": int(round(lng))}, separators=(",", ":")
-  ).encode("utf-8")
-
-
 def _ascii_nonce_16() -> bytes:
   return bytes((b & 0x7F) or 0x01 for b in os.urandom(16))
 
 
-def _has_valid_pkcs7_tail(data: bytes, block_size: int = 16) -> bool:
-  if not data or len(data) % block_size != 0:
-    return False
-  pad_len = data[-1]
-  if pad_len < 1 or pad_len > block_size:
-    return False
-  return all(b == pad_len for b in data[-pad_len:])
+def _build_15_plus_pad1(payload: dict) -> bytes:
+  lat = round(float(payload["lat"]), 1)
+  lng = round(float(payload["lng"]), 1)
+  raw_json = json.dumps({"a": lat, "b": lng}, separators=(",", ":")).encode(
+      "utf-8"
+  )
+  if len(raw_json) > 15:
+    raw_json = json.dumps(
+        {"a": int(round(lat)), "b": int(round(lng))}, separators=(",", ":")
+    ).encode("utf-8")
+  # 15 بايت بالضبط + بايت 0x01 في النهاية = 16 بايت (حشو PKCS7 بطول 1)
+  body_15 = raw_json[:15].ljust(15, b" ")
+  return body_15 + b"\x01"
+
+
+def _ctr_decrypt_16(key_bytes: bytes, nonce_16: bytes, enc_16: bytes) -> bytes:
+  cipher = Cipher(algorithms.AES(key_bytes), modes.CTR(nonce_16))
+  decryptor = cipher.decryptor()
+  return decryptor.update(enc_16) + decryptor.finalize()
 
 
 def encrypt_remit_data(payload: dict, financial_number: str) -> str:
   key_str = build_encryption_key(financial_number)
   key_bytes = key_str.encode("utf-8")[:32]
 
-  plain_short = _build_short_json(payload)
-  padder = padding.PKCS7(128).padder()
-  padded_16 = padder.update(plain_short) + padder.finalize()
-
+  target_16 = _build_15_plus_pad1(payload)
   nonce_16 = _ascii_nonce_16()
   enc_16 = b""
 
-  for _ in range(5000):
+  # البحث عن nonce_16 و enc_16 بحيث يكون آخر بايت في ناتج الفك هو 0x01
+  for _ in range(10000):
     cand_nonce = _ascii_nonce_16()
     cipher = Cipher(algorithms.AES(key_bytes), modes.CTR(cand_nonce))
     encryptor = cipher.encryptor()
-    cand_enc = encryptor.update(padded_16) + encryptor.finalize()
-    if all(0x01 <= b <= 0x7F for b in cand_enc) and _has_valid_pkcs7_tail(
-        cand_enc
-    ):
+    cand_enc = encryptor.update(target_16) + encryptor.finalize()
+    dec_check = _ctr_decrypt_16(key_bytes, cand_nonce, cand_enc)
+    if dec_check[-1] == 0x01 and all(0x01 <= b <= 0x7F for b in cand_enc):
       nonce_16 = cand_nonce
       enc_16 = cand_enc
       break
 
   if not enc_16:
-    for _ in range(5000):
+    for _ in range(10000):
       cand_nonce = _ascii_nonce_16()
       cipher = Cipher(algorithms.AES(key_bytes), modes.CTR(cand_nonce))
       encryptor = cipher.encryptor()
-      cand_enc = encryptor.update(padded_16) + encryptor.finalize()
-      if all(0x01 <= b <= 0x7F for b in cand_enc):
+      cand_enc = encryptor.update(target_16) + encryptor.finalize()
+      dec_check = _ctr_decrypt_16(key_bytes, cand_nonce, cand_enc)
+      if dec_check[-1] == 0x01:
         nonce_16 = cand_nonce
         enc_16 = cand_enc
         break
@@ -203,7 +202,7 @@ def encrypt_remit_data(payload: dict, financial_number: str) -> str:
   if not enc_16:
     cipher = Cipher(algorithms.AES(key_bytes), modes.CTR(nonce_16))
     encryptor = cipher.encryptor()
-    enc_16 = encryptor.update(padded_16) + encryptor.finalize()
+    enc_16 = encryptor.update(target_16) + encryptor.finalize()
 
   raw_32 = nonce_16 + enc_16
   return base64.b64encode(raw_32).decode("utf-8")
@@ -220,9 +219,7 @@ def decrypt_remit_data(data_b64: str, financial_number: str) -> dict:
   key_str = build_encryption_key(financial_number)
   key_bytes = key_str.encode("utf-8")[:32]
 
-  cipher = Cipher(algorithms.AES(key_bytes), modes.CTR(nonce_16))
-  decryptor = cipher.decryptor()
-  padded_16 = decryptor.update(enc_16) + decryptor.finalize()
+  padded_16 = _ctr_decrypt_16(key_bytes, nonce_16, enc_16)
 
   unpadder = padding.PKCS7(128).unpadder()
   plain_bytes = unpadder.update(padded_16) + unpadder.finalize()
