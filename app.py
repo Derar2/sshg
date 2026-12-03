@@ -107,8 +107,16 @@ def _build_short_json(payload: dict) -> bytes:
 
 
 def _ascii_nonce_16() -> bytes:
-  # بايتات في نطاق 0x01..0x7f لتجنب أي تغيير عند مرورها عبر UTF-8 في Dart
   return bytes((b & 0x7F) or 0x01 for b in os.urandom(16))
+
+
+def _has_valid_pkcs7_tail(data: bytes, block_size: int = 16) -> bool:
+  if not data or len(data) % block_size != 0:
+    return False
+  pad_len = data[-1]
+  if pad_len < 1 or pad_len > block_size:
+    return False
+  return all(b == pad_len for b in data[-pad_len:])
 
 
 def encrypt_remit_data(payload: dict, financial_number: str) -> str:
@@ -119,14 +127,37 @@ def encrypt_remit_data(payload: dict, financial_number: str) -> str:
   padder = padding.PKCS7(128).padder()
   padded_16 = padder.update(plain_short) + padder.finalize()
 
-  while True:
-    nonce_16 = _ascii_nonce_16()
+  nonce_16 = _ascii_nonce_16()
+  enc_16 = b""
+
+  # محاولة إيجاد (nonce_16, enc_16) ضمن نطاق ASCII الآمن مع ذيل PKCS7 صحيح
+  for _ in range(5000):
+    cand_nonce = _ascii_nonce_16()
+    cipher = Cipher(algorithms.AES(key_bytes), modes.CTR(cand_nonce))
+    encryptor = cipher.encryptor()
+    cand_enc = encryptor.update(padded_16) + encryptor.finalize()
+    if all(0x01 <= b <= 0x7F for b in cand_enc) and _has_valid_pkcs7_tail(
+        cand_enc
+    ):
+      nonce_16 = cand_nonce
+      enc_16 = cand_enc
+      break
+
+  if not enc_16:
+    for _ in range(5000):
+      cand_nonce = _ascii_nonce_16()
+      cipher = Cipher(algorithms.AES(key_bytes), modes.CTR(cand_nonce))
+      encryptor = cipher.encryptor()
+      cand_enc = encryptor.update(padded_16) + encryptor.finalize()
+      if all(0x01 <= b <= 0x7F for b in cand_enc):
+        nonce_16 = cand_nonce
+        enc_16 = cand_enc
+        break
+
+  if not enc_16:
     cipher = Cipher(algorithms.AES(key_bytes), modes.CTR(nonce_16))
     encryptor = cipher.encryptor()
     enc_16 = encryptor.update(padded_16) + encryptor.finalize()
-    # ضمان سلامة enc_16 أيضاً إذا مرّ عبر UTF-8
-    if all(0x01 <= b <= 0x7F for b in enc_16):
-      break
 
   raw_32 = nonce_16 + enc_16
   return base64.b64encode(raw_32).decode("utf-8")
