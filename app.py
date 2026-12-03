@@ -29,7 +29,7 @@ class RemitLocationRequest(BaseModel):
 
 def build_encryption_key(financial_number: str) -> str:
     """
-    يطابق منطق ApiService::_buildEncryptionKey:
+    يطابق ApiService::_buildEncryptionKey:
     1. عكس النص حرفاً بحرف.
     2. إضافة "hahahah" حتى يصبح الطول 32 حرفاً على الأقل.
     3. اقتصاص أول 64 حرفاً كحد أقصى.
@@ -44,7 +44,6 @@ def encrypt_remit_data(payload: dict, financial_number: str) -> str:
     """
     يولّد سلسلة Base64 تحتوي على:
     iv (16 bytes) + ciphertext (AES-256-CTR / AESMode.sic مع PKCS7)
-    بحيث يقرأ التطبيق أول 16 بايت كـ IV ويفك الباقي إلى JSON يحتوي على lat و lng.
     """
     key_str = build_encryption_key(financial_number)
     key_bytes = key_str.encode("utf-8")[:32]
@@ -68,6 +67,13 @@ def health_check():
 
 @app.api_route("/api/check_remit_location1", methods=["GET", "POST"])
 async def check_remit_location(request: Request):
+    raw_body = await request.body()
+    print("=== INCOMING REQUEST ===")
+    print("METHOD:", request.method)
+    print("HEADERS:", dict(request.headers))
+    print("QUERY PARAMS:", dict(request.query_params))
+    print("RAW BODY:", raw_body.decode("utf-8", errors="replace"))
+
     financial_number = ""
     lat = 15.4542
     lng = 45.3253
@@ -75,7 +81,7 @@ async def check_remit_location(request: Request):
 
     if request.method == "POST":
         try:
-            body = await request.json()
+            body = json.loads(raw_body.decode("utf-8")) if raw_body else {}
             if isinstance(body, dict):
                 financial_number = str(body.get("financial_number") or "")
                 if body.get("lat") is not None:
@@ -84,8 +90,8 @@ async def check_remit_location(request: Request):
                     lng = float(body["lng"])
                 if body.get("location_name"):
                     location_name = str(body["location_name"])
-        except Exception:
-            pass
+        except Exception as e:
+            print("BODY PARSE ERROR:", e)
     else:
         qp = request.query_params
         financial_number = str(qp.get("financial_number") or "")
@@ -103,9 +109,13 @@ async def check_remit_location(request: Request):
 
     encrypted_data = encrypt_remit_data(inner_data, financial_number)
 
-    return {
+    response_payload = {
         "success": True,
         "location_name": location_name,
         "data": encrypted_data,
         "message": "تم التحقق من الرقم المالي بنجاح",
     }
+
+    print("FINANCIAL_NUMBER:", repr(financial_number))
+    print("RESPONSE KEYS:", list(response_payload.keys()))
+    return response_payload
