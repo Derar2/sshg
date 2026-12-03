@@ -4,7 +4,6 @@ import json
 import os
 from pathlib import Path
 
-from cryptography.hazmat.primitives import padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -146,74 +145,43 @@ def _ascii_nonce_16() -> bytes:
   return bytes((b & 0x7F) or 0x01 for b in os.urandom(16))
 
 
-def _build_coord_json_bytes(payload: dict) -> bytes:
+def _build_unpadded_16_block(payload: dict) -> bytes:
+  """يبني كتلة 16 بايت بالضبط بدون حشو PKCS7."""
   lat_val = float(payload["lat"])
   lng_val = float(payload["lng"])
-  for precision in (4, 2, 1, 0):
+  for precision in (3, 2, 1, 0):
     lat_fmt = int(round(lat_val)) if precision == 0 else round(lat_val, precision)
     lng_fmt = int(round(lng_val)) if precision == 0 else round(lng_val, precision)
     raw = json.dumps({"lat": lat_fmt, "lng": lng_fmt}, separators=(",", ":")).encode("utf-8")
-    if len(raw) <= 15:
-      return raw
-  return b'{"lat":0,"lng":0}'
+    if len(raw) <= 16:
+      return raw.ljust(16, b" ")
+  return b'{"lat":0,"lng":0}'.ljust(16, b" ")
 
 
-def _build_padded_block(payload: dict) -> bytes:
-  raw_json = _build_coord_json_bytes(payload)
-  padder = padding.PKCS7(128).padder()
-  return padder.update(raw_json) + padder.finalize()
-
-
-def _ctr_decrypt_16(key_bytes: bytes, nonce_16: bytes, enc_16: bytes) -> bytes:
+def _ctr_transform_16(key_bytes: bytes, nonce_16: bytes, block_16: bytes) -> bytes:
   cipher = Cipher(algorithms.AES(key_bytes), modes.CTR(nonce_16))
-  decryptor = cipher.decryptor()
-  return decryptor.update(enc_16) + decryptor.finalize()
-
-
-def _has_valid_pkcs7_tail(data: bytes, block_size: int = 16) -> bool:
-  if not data or len(data) % block_size != 0:
-    return False
-  pad_len = data[-1]
-  if pad_len < 1 or pad_len > block_size:
-    return False
-  return all(b == pad_len for b in data[-pad_len:])
+  ctx = cipher.encryptor()
+  return ctx.update(block_16) + ctx.finalize()
 
 
 def encrypt_remit_data(payload: dict, financial_number: str) -> str:
   key_str = build_encryption_key(financial_number)
   key_bytes = key_str.encode("utf-8")[:32]
 
-  padded_16 = _build_padded_block(payload)
+  plain_16 = _build_unpadded_16_block(payload)
   nonce_16 = _ascii_nonce_16()
   enc_16 = b""
 
-  for _ in range(15000):
+  for _ in range(10000):
     cand_nonce = _ascii_nonce_16()
-    cipher = Cipher(algorithms.AES(key_bytes), modes.CTR(cand_nonce))
-    encryptor = cipher.encryptor()
-    cand_enc = encryptor.update(padded_16) + encryptor.finalize()
-    dec_check = _ctr_decrypt_16(key_bytes, cand_nonce, cand_enc)
-    if _has_valid_pkcs7_tail(dec_check) and all(0x01 <= b <= 0x7F for b in cand_enc):
+    cand_enc = _ctr_transform_16(key_bytes, cand_nonce, plain_16)
+    if all(0x01 <= b <= 0x7F for b in cand_enc):
       nonce_16 = cand_nonce
       enc_16 = cand_enc
       break
 
   if not enc_16:
-    for _ in range(15000):
-      cand_nonce = _ascii_nonce_16()
-      cipher = Cipher(algorithms.AES(key_bytes), modes.CTR(cand_nonce))
-      encryptor = cipher.encryptor()
-      cand_enc = encryptor.update(padded_16) + encryptor.finalize()
-      dec_check = _ctr_decrypt_16(key_bytes, cand_nonce, cand_enc)
-      if _has_valid_pkcs7_tail(dec_check):
-        nonce_16 = cand_nonce
-        enc_16 = cand_enc
-        break
-
-  if not enc_16:
-    cipher = Cipher(algorithms.AES(key_bytes), modes.CTR(nonce_16))
-    encryptor = cipher.encryptor()
-    enc_16 = encryptor.update(padded_16) + encryptor.finalize()
+    enc_16 = _ctr_transform_16(key_bytes, nonce_16, plain_16)
 
   raw_32 = nonce_16 + enc_16
   return base64.b64encode(raw_32).decode("utf-8")
@@ -230,11 +198,8 @@ def decrypt_remit_data(data_b64: str, financial_number: str) -> dict:
   key_str = build_encryption_key(financial_number)
   key_bytes = key_str.encode("utf-8")[:32]
 
-  padded_16 = _ctr_decrypt_16(key_bytes, nonce_16, enc_16)
-
-  unpadder = padding.PKCS7(128).unpadder()
-  plain_bytes = unpadder.update(padded_16) + unpadder.finalize()
-  parsed = json.loads(plain_bytes.decode("utf-8"))
+  plain_16 = _ctr_transform_16(key_bytes, nonce_16, enc_16).strip()
+  parsed = json.loads(plain_16.decode("utf-8"))
   if isinstance(parsed, dict) and "a" in parsed and "b" in parsed:
     return {"lat": parsed["a"], "lng": parsed["b"]}
   return parsed
