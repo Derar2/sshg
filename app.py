@@ -1,701 +1,564 @@
 import base64
-from datetime import datetime, timezone
+import hashlib
 import json
 import os
-from pathlib import Path
+from datetime import datetime
+from typing import Any, Dict, List, Optional
 
+from cryptography.hazmat.primitives import padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-from fastapi import FastAPI, Request
-from fastapi.middleware.cors import CORSMiddleware
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel
 
-app = FastAPI(title="Remit Location Verification API & Admin")
+app = FastAPI(title="SSHG Server & Admin", version="1.0.0")
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+# ==========================================
+# إعدادات التشفير والحالة داخل الذاكرة
+# ==========================================
+DEFAULT_RAW_KEY = os.getenv(
+    "RAW_KEY", "REPLACE_WITH_KEY_FROM_BUILD_ENCRYPTION_KEY"
 )
+USE_SHA256_KEY = os.getenv("USE_SHA256_KEY", "true").lower() == "true"
 
-CONFIG_FILE = Path("config.json")
-MAX_REQUEST_LOGS = 30
 
-DEFAULT_SETTINGS = {
-    "lat": 15.4542,
-    "lng": 45.3253,
-    "location_name": "الموقع المعتمد",
-    "allowed_numbers": ["504238", "5042381", "56566852"],
-    "unauthorized_message": "الرقم غير مصرح",
+def derive_aes_key(raw_key: str, use_sha256: bool = True) -> bytes:
+  if use_sha256:
+    return hashlib.sha256(raw_key.encode("utf-8")).digest()
+  key_bytes = raw_key.encode("utf-8")
+  if len(key_bytes) < 32:
+    key_bytes = key_bytes.ljust(32, b"\x00")
+  return key_bytes[:32]
+
+
+SERVER_STATE: Dict[str, Any] = {
+    "raw_key": DEFAULT_RAW_KEY,
+    "use_sha256_key": USE_SHA256_KEY,
+    "default_lat": 24.7136,
+    "default_lng": 46.6753,
+    "default_status": True,
+    "default_message": "Verified",
+    "prefix_bytes": 32,
+    # قاموس الأكواد / الأرقام المالية وإحداثياتها الخاصة
+    "codes": {
+        "504238": {
+            "active": True,
+            "lat": 24.7136,
+            "lng": 46.6753,
+            "message": "Verified",
+        }
+    },
+    # سجل آخر 100 طلب وصل إلى الخادم
+    "logs": [],
 }
 
-RECENT_REQUESTS: list[dict] = []
+
+def record_log(
+    method: str, path: str, payload: Any, result_summary: str
+) -> None:
+  SERVER_STATE["logs"].insert(
+      0,
+      {
+          "time": datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC"),
+          "method": method,
+          "path": path,
+          "payload": payload,
+          "result": result_summary,
+      },
+  )
+  SERVER_STATE["logs"] = SERVER_STATE["logs"][:100]
 
 
-def normalize_number(value: str | None) -> str:
-  return "".join(str(value or "").strip().split())
+def encrypt_payload(data: dict) -> str:
+  aes_key = derive_aes_key(
+      SERVER_STATE["raw_key"], SERVER_STATE["use_sha256_key"]
+  )
+  raw_json = json.dumps(data, ensure_ascii=False).encode("utf-8")
+
+  # PKCS7 padding لمضاعفات 16 بايت (128 بت)
+  padder = padding.PKCS7(128).padder()
+  padded_data = padder.update(raw_json) + padder.finalize()
+
+  iv = os.urandom(16)
+  cipher = Cipher(algorithms.AES(aes_key), modes.CBC(iv))
+  encryptor = cipher.encryptor()
+  ciphertext = encryptor.update(padded_data) + encryptor.finalize()
+
+  prefix = b"\x00" * int(SERVER_STATE["prefix_bytes"])
+  full_blob = prefix + iv + ciphertext
+  return base64.b64encode(full_blob).decode("ascii")
 
 
-def load_settings() -> dict:
-  if CONFIG_FILE.exists():
-    try:
-      data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
-      if isinstance(data, dict):
-        raw_allowed = data.get("allowed_numbers")
-        if not isinstance(raw_allowed, list):
-          raw_allowed = DEFAULT_SETTINGS["allowed_numbers"]
-        cleaned_allowed = []
-        for item in raw_allowed:
-          n = normalize_number(item)
-          if n and n not in cleaned_allowed:
-            cleaned_allowed.append(n)
+# ==========================================
+# نماذج البيانات لـ API ولوحة التحكم
+# ==========================================
+class VerifyRequest(BaseModel):
+  code: Optional[str] = None
+  financial_number: Optional[str] = None
+  lat: Optional[float] = None
+  lng: Optional[float] = None
+  latitude: Optional[float] = None
+  longitude: Optional[float] = None
 
-        return {
-            "lat": float(data.get("lat", DEFAULT_SETTINGS["lat"])),
-            "lng": float(data.get("lng", DEFAULT_SETTINGS["lng"])),
-            "location_name": str(
-                data.get("location_name") or DEFAULT_SETTINGS["location_name"]
-            ).strip()
-            or DEFAULT_SETTINGS["location_name"],
-            "allowed_numbers": cleaned_allowed,
-            "unauthorized_message": str(
-                data.get("unauthorized_message")
-                or DEFAULT_SETTINGS["unauthorized_message"]
-            ).strip()
-            or DEFAULT_SETTINGS["unauthorized_message"],
-        }
-    except Exception:
-      pass
+
+class CodeEntry(BaseModel):
+  code: str
+  active: bool = True
+  lat: float = 24.7136
+  lng: float = 46.6753
+  message: str = "Verified"
+
+
+class SettingsUpdate(BaseModel):
+  raw_key: Optional[str] = None
+  use_sha256_key: Optional[bool] = None
+  default_lat: Optional[float] = None
+  default_lng: Optional[float] = None
+  default_status: Optional[bool] = None
+  default_message: Optional[str] = None
+  prefix_bytes: Optional[int] = None
+
+
+# ==========================================
+# نقاط نهاية التطبيق (Verify / Check / Activate)
+# ==========================================
+@app.post("/verify")
+@app.post("/check")
+@app.post("/activate")
+async def verify_endpoint(req: VerifyRequest, request: Request):
+  code_val = (req.code or req.financial_number or "504238").strip()
+  code_cfg = SERVER_STATE["codes"].get(code_val)
+
+  is_active = code_cfg["active"] if code_cfg else SERVER_STATE["default_status"]
+  lat = (
+      req.lat
+      if req.lat is not None
+      else (
+          req.latitude
+          if req.latitude is not None
+          else (code_cfg["lat"] if code_cfg else SERVER_STATE["default_lat"])
+      )
+  )
+  lng = (
+      req.lng
+      if req.lng is not None
+      else (
+          req.longitude
+          if req.longitude is not None
+          else (code_cfg["lng"] if code_cfg else SERVER_STATE["default_lng"])
+      )
+  )
+  msg = (
+      code_cfg["message"] if code_cfg else SERVER_STATE["default_message"]
+  )
+
+  response_obj = {
+      "status": is_active,
+      "success": is_active,
+      "valid": is_active,
+      "code": code_val,
+      "latitude": lat,
+      "longitude": lng,
+      "lat": lat,
+      "lng": lng,
+      "message": msg,
+  }
+
+  encrypted_b64 = encrypt_payload(response_obj)
+  record_log(
+      "POST",
+      request.url.path,
+      req.model_dump(),
+      f"code={code_val}, active={is_active}, lat={lat}, lng={lng}",
+  )
+  return encrypted_b64
+
+
+# ==========================================
+# واجهات إدارة الخادم لـ /admin
+# ==========================================
+@app.get("/api/admin/state")
+def get_admin_state():
   return {
-      **DEFAULT_SETTINGS,
-      "allowed_numbers": list(DEFAULT_SETTINGS["allowed_numbers"]),
+      "raw_key": SERVER_STATE["raw_key"],
+      "use_sha256_key": SERVER_STATE["use_sha256_key"],
+      "default_lat": SERVER_STATE["default_lat"],
+      "default_lng": SERVER_STATE["default_lng"],
+      "default_status": SERVER_STATE["default_status"],
+      "default_message": SERVER_STATE["default_message"],
+      "prefix_bytes": SERVER_STATE["prefix_bytes"],
+      "codes": SERVER_STATE["codes"],
+      "logs": SERVER_STATE["logs"],
   }
 
 
-def save_settings(settings: dict) -> dict:
-  raw_allowed = settings.get("allowed_numbers")
-  if isinstance(raw_allowed, str):
-    candidates = raw_allowed.replace(",", "\n").splitlines()
-  elif isinstance(raw_allowed, list):
-    candidates = raw_allowed
-  else:
-    candidates = CURRENT_SETTINGS["allowed_numbers"]
+@app.post("/api/admin/settings")
+def update_settings(cfg: SettingsUpdate):
+  if cfg.raw_key is not None:
+    SERVER_STATE["raw_key"] = cfg.raw_key
+  if cfg.use_sha256_key is not None:
+    SERVER_STATE["use_sha256_key"] = cfg.use_sha256_key
+  if cfg.default_lat is not None:
+    SERVER_STATE["default_lat"] = cfg.default_lat
+  if cfg.default_lng is not None:
+    SERVER_STATE["default_lng"] = cfg.default_lng
+  if cfg.default_status is not None:
+    SERVER_STATE["default_status"] = cfg.default_status
+  if cfg.default_message is not None:
+    SERVER_STATE["default_message"] = cfg.default_message
+  if cfg.prefix_bytes is not None:
+    SERVER_STATE["prefix_bytes"] = max(0, int(cfg.prefix_bytes))
+  record_log("POST", "/api/admin/settings", cfg.model_dump(), "Settings updated")
+  return {"ok": True, "state": get_admin_state()}
 
-  cleaned_allowed = []
-  for item in candidates:
-    n = normalize_number(item)
-    if n and n not in cleaned_allowed:
-      cleaned_allowed.append(n)
 
-  clean = {
-      "lat": float(settings["lat"]),
-      "lng": float(settings["lng"]),
-      "location_name": str(settings["location_name"]).strip()
-      or DEFAULT_SETTINGS["location_name"],
-      "allowed_numbers": cleaned_allowed,
-      "unauthorized_message": str(
-          settings.get("unauthorized_message")
-          or DEFAULT_SETTINGS["unauthorized_message"]
-      ).strip()
-      or DEFAULT_SETTINGS["unauthorized_message"],
+@app.post("/api/admin/codes")
+def upsert_code(entry: CodeEntry):
+  key = entry.code.strip()
+  if not key:
+    raise HTTPException(status_code=400, detail="Code cannot be empty")
+  SERVER_STATE["codes"][key] = {
+      "active": entry.active,
+      "lat": entry.lat,
+      "lng": entry.lng,
+      "message": entry.message,
   }
-  try:
-    CONFIG_FILE.write_text(
-        json.dumps(clean, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
-  except Exception as e:
-    print("CONFIG SAVE WARNING:", e)
-  return clean
+  record_log("POST", "/api/admin/codes", entry.model_dump(), f"Saved code {key}")
+  return {"ok": True, "codes": SERVER_STATE["codes"]}
 
 
-def record_request(entry: dict) -> None:
-  RECENT_REQUESTS.insert(0, entry)
-  if len(RECENT_REQUESTS) > MAX_REQUEST_LOGS:
-    del RECENT_REQUESTS[MAX_REQUEST_LOGS:]
+@app.delete("/api/admin/codes/{code}")
+def delete_code(code: str):
+  if code in SERVER_STATE["codes"]:
+    del SERVER_STATE["codes"][code]
+    record_log("DELETE", f"/api/admin/codes/{code}", {}, f"Deleted {code}")
+  return {"ok": True, "codes": SERVER_STATE["codes"]}
 
 
-CURRENT_SETTINGS = load_settings()
+@app.post("/api/admin/clear-logs")
+def clear_logs():
+  SERVER_STATE["logs"] = []
+  return {"ok": True}
 
 
-class LocationSettingsUpdate(BaseModel):
-  lat: float
-  lng: float
-  location_name: str
-  allowed_numbers: list[str] | str | None = None
-  unauthorized_message: str | None = None
-
-
-class DecryptTestRequest(BaseModel):
-  financial_number: str
-  data_b64: str | None = None
-  lat: float | None = None
-  lng: float | None = None
-
-
-def build_encryption_key(financial_number: str) -> str:
-  reversed_num = normalize_number(financial_number)[::-1]
-  while len(reversed_num) < 32:
-    reversed_num = "hahahah" + reversed_num
-  return reversed_num[:64]
-
-
-def _ascii_nonce_16() -> bytes:
-  return bytes((b & 0x7F) or 0x01 for b in os.urandom(16))
-
-
-def _build_unpadded_16_block(payload: dict) -> bytes:
-  """يبني كتلة 16 بايت بالضبط بدون حشو PKCS7."""
-  lat_val = float(payload["lat"])
-  lng_val = float(payload["lng"])
-  for precision in (3, 2, 1, 0):
-    lat_fmt = int(round(lat_val)) if precision == 0 else round(lat_val, precision)
-    lng_fmt = int(round(lng_val)) if precision == 0 else round(lng_val, precision)
-    raw = json.dumps({"lat": lat_fmt, "lng": lng_fmt}, separators=(",", ":")).encode("utf-8")
-    if len(raw) <= 16:
-      return raw.ljust(16, b" ")
-  return b'{"lat":0,"lng":0}'.ljust(16, b" ")
-
-
-def _ctr_transform_16(key_bytes: bytes, nonce_16: bytes, block_16: bytes) -> bytes:
-  cipher = Cipher(algorithms.AES(key_bytes), modes.CTR(nonce_16))
-  ctx = cipher.encryptor()
-  return ctx.update(block_16) + ctx.finalize()
-
-
-def encrypt_remit_data(payload: dict, financial_number: str) -> str:
-  key_str = build_encryption_key(financial_number)
-  key_bytes = key_str.encode("utf-8")[:32]
-
-  plain_16 = _build_unpadded_16_block(payload)
-  nonce_16 = _ascii_nonce_16()
-  enc_16 = b""
-
-  for _ in range(10000):
-    cand_nonce = _ascii_nonce_16()
-    cand_enc = _ctr_transform_16(key_bytes, cand_nonce, plain_16)
-    if all(0x01 <= b <= 0x7F for b in cand_enc):
-      nonce_16 = cand_nonce
-      enc_16 = cand_enc
-      break
-
-  if not enc_16:
-    enc_16 = _ctr_transform_16(key_bytes, nonce_16, plain_16)
-
-  raw_32 = nonce_16 + enc_16
-  return base64.b64encode(raw_32).decode("utf-8")
-
-
-def decrypt_remit_data(data_b64: str, financial_number: str) -> dict:
-  raw = base64.b64decode(data_b64.strip())
-  if len(raw) < 32:
-    raise ValueError(f"طول البيانات غير كافٍ: {len(raw)} بايت")
-
-  nonce_16 = raw[:16]
-  enc_16 = raw[16:32]
-
-  key_str = build_encryption_key(financial_number)
-  key_bytes = key_str.encode("utf-8")[:32]
-
-  plain_16 = _ctr_transform_16(key_bytes, nonce_16, enc_16).strip()
-  parsed = json.loads(plain_16.decode("utf-8"))
-  if isinstance(parsed, dict) and "a" in parsed and "b" in parsed:
-    return {"lat": parsed["a"], "lng": parsed["b"]}
-  return parsed
-
-
-@app.get("/")
-def health_check():
+@app.post("/api/admin/test-encrypt")
+def test_encrypt(payload: Dict[str, Any]):
+  b64 = encrypt_payload(payload)
+  raw = base64.b64decode(b64)
+  after_prefix = raw[int(SERVER_STATE["prefix_bytes"]) :]
+  iv = after_prefix[:16]
+  ct = after_prefix[16:]
   return {
-      "status": "ok",
-      "service": "check_remit_location1",
-      "admin_url": "/admin",
-      "settings": CURRENT_SETTINGS,
-      "recent_requests_count": len(RECENT_REQUESTS),
+      "base64": b64,
+      "total_decoded_bytes": len(raw),
+      "iv_bytes": len(iv),
+      "ciphertext_bytes": len(ct),
+      "mod_16": len(ct) % 16,
   }
 
 
-@app.get("/api/settings")
-def get_settings_api():
-  return CURRENT_SETTINGS
-
-
-@app.post("/api/settings")
-def update_settings_api(payload: LocationSettingsUpdate):
-  global CURRENT_SETTINGS
-  CURRENT_SETTINGS = save_settings(payload.model_dump())
-  return {"status": "saved", "settings": CURRENT_SETTINGS}
-
-
-@app.get("/api/requests")
-def get_requests_api():
-  return {"count": len(RECENT_REQUESTS), "requests": RECENT_REQUESTS}
-
-
-@app.post("/api/requests/clear")
-def clear_requests_api():
-  RECENT_REQUESTS.clear()
-  return {"status": "cleared"}
-
-
-@app.post("/api/test-crypto")
-def test_crypto_api(req: DecryptTestRequest):
-  try:
-    fn = normalize_number(req.financial_number)
-    key_str = build_encryption_key(fn)
-    key_bytes = key_str.encode("utf-8")[:32]
-
-    if req.data_b64 and req.data_b64.strip():
-      decrypted = decrypt_remit_data(req.data_b64.strip(), fn)
-      return {
-          "ok": True,
-          "mode": "decrypt",
-          "financial_number": fn,
-          "derived_key_32_utf8": key_bytes.decode("utf-8", errors="replace"),
-          "decrypted_payload": decrypted,
-      }
-
-    sample_payload = {
-        "lat": float(
-            req.lat if req.lat is not None else CURRENT_SETTINGS["lat"]
-        ),
-        "lng": float(
-            req.lng if req.lng is not None else CURRENT_SETTINGS["lng"]
-        ),
-    }
-    token = encrypt_remit_data(sample_payload, fn)
-    decrypted = decrypt_remit_data(token, fn)
-    return {
-        "ok": True,
-        "mode": "encrypt_and_verify",
-        "financial_number": fn,
-        "derived_key_32_utf8": key_bytes.decode("utf-8", errors="replace"),
-        "sample_payload": sample_payload,
-        "encrypted_data": token,
-        "verified_decrypted": decrypted,
-    }
-  except Exception as e:
-    return JSONResponse(
-        status_code=400,
-        content={"ok": False, "error": f"{type(e).__name__}: {e}"},
-    )
-
-
-@app.get("/admin", response_class=HTMLResponse)
-def admin_panel():
-  html = """<!DOCTYPE html>
+# ==========================================
+# لوحة التحكم /admin
+# ==========================================
+ADMIN_HTML = """<!DOCTYPE html>
 <html lang="ar" dir="rtl">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>لوحة تحكم التصريح والموقع وسجل الطلبات</title>
+  <title>لوحة تحكم الخادم - SSHG Admin</title>
   <style>
     * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
-    body {
-      margin: 0;
-      min-height: 100vh;
-      background: #0f172a;
-      color: #e2e8f0;
-      padding: 20px;
-    }
-    .container {
-      max-width: 960px;
-      margin: 0 auto;
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 18px;
-    }
-    @media (max-width: 780px) {
-      .container { grid-template-columns: 1fr; }
-    }
-    .card {
-      background: #1e293b;
-      border: 1px solid #334155;
-      border-radius: 16px;
-      padding: 20px;
-      box-shadow: 0 16px 32px rgba(0,0,0,0.3);
-    }
-    .card.full { grid-column: 1 / -1; }
-    h1 { margin: 0 0 6px; font-size: 20px; color: #f8fafc; }
-    h2 { margin: 0 0 12px; font-size: 16px; color: #f8fafc; }
-    p.sub { margin: 0 0 16px; font-size: 13px; color: #94a3b8; }
-    .field { margin-bottom: 14px; }
-    label { display: block; margin-bottom: 6px; font-size: 13px; color: #cbd5e1; }
-    input, textarea {
-      width: 100%;
-      padding: 10px 12px;
-      border-radius: 10px;
-      border: 1px solid #475569;
-      background: #0f172a;
-      color: #f8fafc;
-      font-size: 14px;
-      outline: none;
-    }
-    input:focus, textarea:focus { border-color: #38bdf8; }
-    textarea { min-height: 85px; resize: vertical; font-family: monospace; direction: ltr; text-align: left; }
-    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
-    button {
-      padding: 10px 14px;
-      border: none;
-      border-radius: 10px;
-      background: #0284c7;
-      color: #fff;
-      font-size: 14px;
-      font-weight: 600;
-      cursor: pointer;
-    }
+    body { margin: 0; background: #0f172a; color: #e2e8f0; padding: 20px; }
+    .container { max-width: 1100px; margin: auto; }
+    .header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 20px; border-bottom: 1px solid #334155; padding-bottom: 12px; }
+    .badge { background: #1e293b; border: 1px solid #38bdf8; color: #7dd3fc; padding: 6px 12px; border-radius: 8px; font-size: 13px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; margin-bottom: 20px; }
+    .card { background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 16px; }
+    h2 { margin: 0 0 12px 0; font-size: 18px; color: #38bdf8; }
+    label { display: block; font-size: 13px; color: #94a3b8; margin-top: 10px; margin-bottom: 4px; }
+    input, select { width: 100%; padding: 9px 11px; border-radius: 8px; border: 1px solid #475569; background: #0f172a; color: #f8fafc; font-size: 14px; }
+    .row { display: flex; gap: 10px; }
+    .row > div { flex: 1; }
+    button { margin-top: 14px; padding: 10px 16px; border-radius: 8px; border: none; background: #0284c7; color: white; font-weight: 600; cursor: pointer; }
     button:hover { background: #0369a1; }
-    button.secondary { background: #334155; color: #e2e8f0; }
+    button.danger { background: #dc2626; }
+    button.danger:hover { background: #b91c1c; }
+    button.secondary { background: #334155; }
     button.secondary:hover { background: #475569; }
-    button.danger { background: #7f1d1d; color: #fecaca; }
-    button.danger:hover { background: #991b1b; }
-    .btn-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-    .msg {
-      margin-top: 12px;
-      padding: 10px 12px;
-      border-radius: 10px;
-      font-size: 13px;
-      display: none;
-      word-break: break-word;
-    }
-    .msg.ok { display: block; background: #064e3b; color: #a7f3d0; border: 1px solid #10b981; }
-    .msg.err { display: block; background: #450a0a; color: #fecaca; border: 1px solid #ef4444; }
-    pre {
-      margin: 10px 0 0;
-      padding: 12px;
-      background: #0f172a;
-      border: 1px solid #334155;
-      border-radius: 10px;
-      font-size: 12px;
-      color: #bae6fd;
-      overflow-x: auto;
-      direction: ltr;
-      text-align: left;
-    }
-    .table-wrap { overflow-x: auto; }
-    table { width: 100%; border-collapse: collapse; font-size: 13px; }
-    th, td {
-      padding: 9px 10px;
-      border-bottom: 1px solid #334155;
-      text-align: right;
-      vertical-align: top;
-    }
-    th { color: #94a3b8; font-weight: 600; background: #0f172a; }
-    .mono { font-family: monospace; direction: ltr; text-align: left; }
-    .badge {
-      display: inline-block;
-      padding: 2px 8px;
-      border-radius: 999px;
-      font-size: 11px;
-      background: #0c4a6e;
-      color: #7dd3fc;
-    }
-    .badge.ok { background: #064e3b; color: #6ee7b7; }
-    .badge.no { background: #450a0a; color: #fca5a5; }
+    table { width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 13px; }
+    th, td { border-bottom: 1px solid #334155; padding: 8px; text-align: right; }
+    th { color: #94a3b8; }
+    .pill-ok { color: #4ade80; font-weight: 600; }
+    .pill-off { color: #f87171; font-weight: 600; }
+    pre { background: #0b1120; padding: 12px; border-radius: 8px; overflow-x: auto; font-size: 12px; color: #a5f3fc; border: 1px solid #1e293b; }
+    .toast { position: fixed; bottom: 20px; left: 20px; background: #16a34a; color: white; padding: 10px 16px; border-radius: 8px; display: none; font-size: 14px; z-index: 99; }
   </style>
 </head>
 <body>
   <div class="container">
-    <div class="card">
-      <h1>إعدادات التصريح والموقع المعتمد</h1>
-      <p class="sub">تحديد الأرقام المالية / الحوالات المصرحة والإحداثيات الجغرافية</p>
+    <div class="header">
+      <div>
+        <h1 style="margin:0;font-size:22px;">لوحة إدارة الخادم — SSHG</h1>
+        <div style="font-size:13px;color:#94a3b8;">إدارة التشفير، الأكواد المالية، الإحداثيات، وسجل الطلبات</div>
+      </div>
+      <div class="badge" id="server-url">https://sshg.onrender.com/admin</div>
+    </div>
 
-      <form id="settingsForm">
-        <div class="field">
-          <label for="location_name">اسم الموقع (location_name)</label>
-          <input id="location_name" name="location_name" type="text" required />
-        </div>
+    <div class="grid">
+      <div class="card">
+        <h2>إعدادات التشفير والافتراضيات</h2>
+        <label>المفتاح الخام (RAW_KEY)</label>
+        <input id="raw_key" type="text" />
 
-        <div class="grid-2">
-          <div class="field">
-            <label for="lat">خط العرض (lat)</label>
-            <input id="lat" name="lat" type="number" step="any" required />
+        <div class="row">
+          <div>
+            <label>اشتقاق SHA-256 (32 بايت)</label>
+            <select id="use_sha256_key">
+              <option value="true">نعم (SHA-256)</option>
+              <option value="false">لا (مباشر 32 بايت)</option>
+            </select>
           </div>
-          <div class="field">
-            <label for="lng">خط الطول (lng)</label>
-            <input id="lng" name="lng" type="number" step="any" required />
+          <div>
+            <label>حجم البادئة (Prefix Bytes)</label>
+            <input id="prefix_bytes" type="number" min="0" max="256" />
           </div>
         </div>
 
-        <div class="field">
-          <label for="allowed_numbers">الأرقام المالية / أرقام الحوالات المصرحة (رقم في كل سطر أو مفصول بفاصلة)</label>
-          <textarea id="allowed_numbers" name="allowed_numbers" placeholder="504238&#10;56566852"></textarea>
+        <div class="row">
+          <div>
+            <label>خط العرض الافتراضي (Lat)</label>
+            <input id="default_lat" type="number" step="any" />
+          </div>
+          <div>
+            <label>خط الطول الافتراضي (Lng)</label>
+            <input id="default_lng" type="number" step="any" />
+          </div>
         </div>
 
-        <div class="field">
-          <label for="unauthorized_message">رسالة الرفض عند إدخال رقم غير مصرح</label>
-          <input id="unauthorized_message" name="unauthorized_message" type="text" required />
+        <div class="row">
+          <div>
+            <label>الحالة الافتراضية (Status)</label>
+            <select id="default_status">
+              <option value="true">مفعل (true)</option>
+              <option value="false">معطل (false)</option>
+            </select>
+          </div>
+          <div>
+            <label>الرسالة الافتراضية (Message)</label>
+            <input id="default_message" type="text" />
+          </div>
         </div>
 
-        <button type="submit">حفظ الإعدادات</button>
-      </form>
+        <button onclick="saveSettings()">حفظ الإعدادات</button>
+      </div>
 
-      <div id="statusBox" class="msg"></div>
+      <div class="card">
+        <h2>إضافة / تحديث رقم مالي أو كود</h2>
+        <label>الرقم المالي / الكود</label>
+        <input id="code_input" type="text" placeholder="مثال: 504238" />
+
+        <div class="row">
+          <div>
+            <label>خط العرض (Lat)</label>
+            <input id="code_lat" type="number" step="any" value="24.7136" />
+          </div>
+          <div>
+            <label>خط الطول (Lng)</label>
+            <input id="code_lng" type="number" step="any" value="46.6753" />
+          </div>
+        </div>
+
+        <div class="row">
+          <div>
+            <label>الحالة</label>
+            <select id="code_active">
+              <option value="true">نشط (true)</option>
+              <option value="false">غير نشط (false)</option>
+            </select>
+          </div>
+          <div>
+            <label>الرسالة</label>
+            <input id="code_message" type="text" value="Verified" />
+          </div>
+        </div>
+
+        <button onclick="saveCode()">حفظ الكود</button>
+
+        <h2 style="margin-top:20px;">اختبار التشفير ومضاعفات 16 بايت</h2>
+        <button class="secondary" onclick="runEncryptTest()">توليد وفحص حزمة اختبار</button>
+        <pre id="test_output">اضغط لتوليد حزمة اختبار وفحص أطوال البايتات...</pre>
+      </div>
+    </div>
+
+    <div class="card" style="margin-bottom:20px;">
+      <h2>الأكواد المسجلة</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>الكود</th>
+            <th>الحالة</th>
+            <th>الإحداثيات (Lat, Lng)</th>
+            <th>الرسالة</th>
+            <th>إجراء</th>
+          </tr>
+        </thead>
+        <tbody id="codes_table"></tbody>
+      </table>
     </div>
 
     <div class="card">
-      <h2>اختبار التشفير وفك التشفير</h2>
-      <p class="sub">توليد وفحص قيمة data لأي رقم مالي</p>
-
-      <div class="field">
-        <label for="test_fn">الرقم المالي (financial_number)</label>
-        <input id="test_fn" type="text" value="504238" class="mono" />
-      </div>
-
-      <div class="field">
-        <label for="test_b64">قيمة Base64 لفك تشفيرها (اختياري)</label>
-        <textarea id="test_b64" placeholder="اتركه فارغاً لتوليد واختبار الإعدادات الحالية"></textarea>
-      </div>
-
-      <div class="btn-row">
-        <button type="button" id="runCryptoBtn">تشغيل الاختبار</button>
-      </div>
-
-      <pre id="cryptoOut">جاهز للاختبار...</pre>
-    </div>
-
-    <div class="card full">
-      <div class="btn-row" style="justify-content: space-between; margin-bottom: 12px;">
-        <div>
-          <h2 style="margin: 0;">سجل آخر الطلبات الواردة إلى /api/check_remit_location1</h2>
-          <p class="sub" style="margin: 4px 0 0;">يتحدث تلقائياً كل 3 ثوانٍ لمتابعة حالة التصريح والطلبات</p>
-        </div>
-        <div class="btn-row">
-          <button type="button" class="secondary" id="refreshReqBtn">تحديث الآن</button>
-          <button type="button" class="danger" id="clearReqBtn">مسح السجل</button>
+      <div style="display:flex;justify-content:space-between;align-items:center;">
+        <h2 style="margin:0;">سجل الطلبات الأخيرة</h2>
+        <div style="display:flex;gap:8px;">
+          <button class="secondary" style="margin:0;" onclick="loadState()">تحديث</button>
+          <button class="danger" style="margin:0;" onclick="clearLogs()">مسح السجل</button>
         </div>
       </div>
-
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>الوقت (UTC)</th>
-              <th>الحالة</th>
-              <th>الرقم المالي</th>
-              <th>الموقع / الإحداثيات</th>
-              <th>الرسالة</th>
-            </tr>
-          </thead>
-          <tbody id="requestsBody">
-            <tr><td colspan="5" style="text-align:center; color:#94a3b8;">لا توجد طلبات مسجلة بعد</td></tr>
-          </tbody>
-        </table>
-      </div>
+      <table>
+        <thead>
+          <tr>
+            <th>الوقت</th>
+            <th>المسار</th>
+            <th>البيانات المرسلة</th>
+            <th>النتيجة</th>
+          </tr>
+        </thead>
+        <tbody id="logs_table"></tbody>
+      </table>
     </div>
   </div>
 
+  <div class="toast" id="toast">تم الحفظ بنجاح</div>
+
   <script>
-    const form = document.getElementById("settingsForm");
-    const statusBox = document.getElementById("statusBox");
-    const cryptoOut = document.getElementById("cryptoOut");
-    const requestsBody = document.getElementById("requestsBody");
-
-    function showMsg(text, ok = true) {
-      statusBox.textContent = text;
-      statusBox.className = "msg " + (ok ? "ok" : "err");
+    function showToast(msg = "تم الحفظ بنجاح") {
+      const t = document.getElementById("toast");
+      t.textContent = msg;
+      t.style.display = "block";
+      setTimeout(() => { t.style.display = "none"; }, 2200);
     }
 
-    async function loadCurrent() {
-      try {
-        const res = await fetch("/api/settings");
-        const data = await res.json();
-        document.getElementById("location_name").value = data.location_name ?? "";
-        document.getElementById("lat").value = data.lat ?? "";
-        document.getElementById("lng").value = data.lng ?? "";
-        document.getElementById("allowed_numbers").value = Array.isArray(data.allowed_numbers)
-          ? data.allowed_numbers.join("\\n")
-          : "";
-        document.getElementById("unauthorized_message").value = data.unauthorized_message ?? "الرقم غير مصرح";
-      } catch (e) {
-        showMsg("تعذر تحميل الإعدادات الحالية", false);
-      }
-    }
+    async function loadState() {
+      const res = await fetch("/api/admin/state");
+      const data = await res.json();
 
-    form.addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const payload = {
-        location_name: document.getElementById("location_name").value.trim(),
-        lat: parseFloat(document.getElementById("lat").value),
-        lng: parseFloat(document.getElementById("lng").value),
-        allowed_numbers: document.getElementById("allowed_numbers").value,
-        unauthorized_message: document.getElementById("unauthorized_message").value.trim(),
-      };
+      document.getElementById("raw_key").value = data.raw_key;
+      document.getElementById("use_sha256_key").value = String(data.use_sha256_key);
+      document.getElementById("prefix_bytes").value = data.prefix_bytes;
+      document.getElementById("default_lat").value = data.default_lat;
+      document.getElementById("default_lng").value = data.default_lng;
+      document.getElementById("default_status").value = String(data.default_status);
+      document.getElementById("default_message").value = data.default_message;
 
-      try {
-        const res = await fetch("/api/settings", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
-        });
-        if (!res.ok) throw new Error("failed");
-        const out = await res.json();
-        showMsg(`تم الحفظ (${out.settings.allowed_numbers.length} رقم مصرح): ${out.settings.location_name}`, true);
-      } catch (err) {
-        showMsg("حدث خطأ أثناء حفظ الإعدادات", false);
-      }
-    });
-
-    document.getElementById("runCryptoBtn").addEventListener("click", async () => {
-      const fn = document.getElementById("test_fn").value.trim();
-      const b64 = document.getElementById("test_b64").value.trim();
-      cryptoOut.textContent = "جاري التنفيذ...";
-      try {
-        const res = await fetch("/api/test-crypto", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            financial_number: fn,
-            data_b64: b64 || null,
-          }),
-        });
-        const out = await res.json();
-        cryptoOut.textContent = JSON.stringify(out, null, 2);
-      } catch (e) {
-        cryptoOut.textContent = "خطأ أثناء تنفيذ الاختبار: " + e;
-      }
-    });
-
-    function escapeHtml(s) {
-      return String(s ?? "")
-        .replaceAll("&", "&amp;")
-        .replaceAll("<", "&lt;")
-        .replaceAll(">", "&gt;")
-        .replaceAll('"', "&quot;");
-    }
-
-    async function loadRequests() {
-      try {
-        const res = await fetch("/api/requests");
-        const data = await res.json();
-        const items = data.requests || [];
-        if (!items.length) {
-          requestsBody.innerHTML = '<tr><td colspan="5" style="text-align:center; color:#94a3b8;">لا توجد طلبات مسجلة بعد</td></tr>';
-          return;
-        }
-        requestsBody.innerHTML = items.map(item => `
+      const codesBody = document.getElementById("codes_table");
+      codesBody.innerHTML = "";
+      for (const [code, info] of Object.entries(data.codes)) {
+        codesBody.innerHTML += `
           <tr>
-            <td class="mono">${escapeHtml(item.timestamp)}</td>
-            <td><span class="badge ${item.authorized ? "ok" : "no"}">${item.authorized ? "مصرح" : "غير مصرح"}</span></td>
-            <td class="mono">${escapeHtml(item.financial_number)}</td>
-            <td>${escapeHtml(item.location_name)} <span class="mono">(${escapeHtml(item.lat)}, ${escapeHtml(item.lng)})</span></td>
-            <td>${escapeHtml(item.message || "-")}</td>
+            <td><strong>${code}</strong></td>
+            <td class="${info.active ? 'pill-ok' : 'pill-off'}">${info.active ? 'نشط' : 'معطل'}</td>
+            <td>${info.lat}, ${info.lng}</td>
+            <td>${info.message}</td>
+            <td><button class="danger" style="margin:0;padding:5px 10px;" onclick="deleteCode('${code}')">حذف</button></td>
           </tr>
-        `).join("");
-      } catch (e) {
-        // تجاهل خطأ التحديث الدوري المؤقت
+        `;
+      }
+
+      const logsBody = document.getElementById("logs_table");
+      logsBody.innerHTML = "";
+      for (const item of data.logs) {
+        logsBody.innerHTML += `
+          <tr>
+            <td>${item.time}</td>
+            <td><code>${item.path}</code></td>
+            <td><code>${JSON.stringify(item.payload)}</code></td>
+            <td>${item.result}</td>
+          </tr>
+        `;
       }
     }
 
-    document.getElementById("refreshReqBtn").addEventListener("click", loadRequests);
-    document.getElementById("clearReqBtn").addEventListener("click", async () => {
-      await fetch("/api/requests/clear", { method: "POST" });
-      loadRequests();
-    });
+    async function saveSettings() {
+      const body = {
+        raw_key: document.getElementById("raw_key").value,
+        use_sha256_key: document.getElementById("use_sha256_key").value === "true",
+        prefix_bytes: parseInt(document.getElementById("prefix_bytes").value || "32", 10),
+        default_lat: parseFloat(document.getElementById("default_lat").value),
+        default_lng: parseFloat(document.getElementById("default_lng").value),
+        default_status: document.getElementById("default_status").value === "true",
+        default_message: document.getElementById("default_message").value
+      };
+      await fetch("/api/admin/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body)
+      });
+      showToast("تم حفظ الإعدادات");
+      loadState();
+    }
 
-    loadCurrent();
-    loadRequests();
-    setInterval(loadRequests, 3000);
+    async function saveCode() {
+      const body = {
+        code: document.getElementById("code_input").value.trim(),
+        lat: parseFloat(document.getElementById("code_lat").value),
+        lng: parseFloat(document.getElementById("code_lng").value),
+        active: document.getElementById("code_active").value === "true",
+        message: document.getElementById("code_message").value
+      };
+      const res = await fetch("/api/admin/codes", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body)
+      });
+      if (res.ok) {
+        showToast("تم حفظ الكود");
+        loadState();
+      }
+    }
+
+    async function deleteCode(code) {
+      await fetch(`/api/admin/codes/${encodeURIComponent(code)}`, { method: "DELETE" });
+      showToast("تم حذف الكود");
+      loadState();
+    }
+
+    async function clearLogs() {
+      await fetch("/api/admin/clear-logs", { method: "POST" });
+      showToast("تم مسح السجل");
+      loadState();
+    }
+
+    async function runEncryptTest() {
+      const sample = {
+        status: true,
+        success: true,
+        valid: true,
+        code: document.getElementById("code_input").value.trim() || "504238",
+        latitude: parseFloat(document.getElementById("default_lat").value) || 24.7136,
+        longitude: parseFloat(document.getElementById("default_lng").value) || 46.6753,
+        message: document.getElementById("default_message").value || "Verified"
+      };
+      const res = await fetch("/api/admin/test-encrypt", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(sample)
+      });
+      const out = await res.json();
+      document.getElementById("test_output").textContent = JSON.stringify(out, null, 2);
+    }
+
+    loadState();
   </script>
 </body>
 </html>
 """
-  return HTMLResponse(content=html)
 
 
-@app.api_route("/api/check_remit_location1", methods=["GET", "POST"])
-async def check_remit_location(request: Request):
-  raw_body = await request.body()
-  financial_number = ""
-  lat = float(CURRENT_SETTINGS["lat"])
-  lng = float(CURRENT_SETTINGS["lng"])
-  location_name = str(CURRENT_SETTINGS["location_name"])
+@app.get("/admin", response_class=HTMLResponse)
+def admin_dashboard():
+  return ADMIN_HTML
 
-  if request.method == "POST":
-    try:
-      body = json.loads(raw_body.decode("utf-8")) if raw_body else {}
-      if isinstance(body, dict):
-        financial_number = normalize_number(
-            body.get("financial_number")
-            or body.get("remit_number")
-            or body.get("number")
-            or ""
-        )
-        if body.get("lat") is not None:
-          lat = float(body["lat"])
-        if body.get("lng") is not None:
-          lng = float(body["lng"])
-        if body.get("location_name"):
-          location_name = str(body["location_name"]).strip()
-    except Exception as e:
-      print("BODY PARSE ERROR:", e)
-  else:
-    qp = request.query_params
-    financial_number = normalize_number(
-        qp.get("financial_number")
-        or qp.get("remit_number")
-        or qp.get("number")
-        or ""
-    )
-    if qp.get("lat") is not None:
-      lat = float(qp["lat"])
-    if qp.get("lng") is not None:
-      lng = float(qp["lng"])
-    if qp.get("location_name"):
-      location_name = str(qp["location_name"]).strip()
 
-  allowed_set = set(CURRENT_SETTINGS.get("allowed_numbers") or [])
-  is_authorized = bool(financial_number and financial_number in allowed_set)
-
-  if not is_authorized:
-    unauth_msg = str(
-        CURRENT_SETTINGS.get("unauthorized_message") or "الرقم غير مصرح"
-    )
-    response_payload = {
-        "success": False,
-        "authorized": False,
-        "location_name": location_name,
-        "lat": lat,
-        "lng": lng,
-        "data": "",
-        "message": unauth_msg,
-    }
-    record_request({
-        "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
-        "method": request.method,
-        "authorized": False,
-        "financial_number": financial_number,
-        "location_name": location_name,
-        "lat": lat,
-        "lng": lng,
-        "message": unauth_msg,
-    })
-    return JSONResponse(content=response_payload)
-
-  inner_data = {"lat": lat, "lng": lng}
-  encrypted_data = encrypt_remit_data(inner_data, financial_number)
-  success_msg = "تم التحقق من الرقم المالي بنجاح"
-
-  response_payload = {
-      "success": True,
-      "authorized": True,
-      "location_name": location_name,
-      "lat": lat,
-      "lng": lng,
-      "data": encrypted_data,
-      "message": success_msg,
-  }
-
-  record_request({
-      "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
-      "method": request.method,
-      "authorized": True,
-      "financial_number": financial_number,
-      "location_name": location_name,
-      "lat": lat,
-      "lng": lng,
-      "message": success_msg,
-  })
-
-  return JSONResponse(content=response_payload)
+@app.get("/health")
+def health():
+  return JSONResponse({"ok": True, "admin": "/admin"})
