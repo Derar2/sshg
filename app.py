@@ -34,199 +34,207 @@ RECENT_REQUESTS: list[dict] = []
 
 
 def load_settings() -> dict:
-    if CONFIG_FILE.exists():
-        try:
-            data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                return {
-                    "lat": float(data.get("lat", DEFAULT_SETTINGS["lat"])),
-                    "lng": float(data.get("lng", DEFAULT_SETTINGS["lng"])),
-                    "location_name": str(
-                        data.get("location_name") or DEFAULT_SETTINGS["location_name"]
-                    ),
-                }
-        except Exception:
-            pass
-    return dict(DEFAULT_SETTINGS)
+  if CONFIG_FILE.exists():
+    try:
+      data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+      if isinstance(data, dict):
+        return {
+            "lat": float(data.get("lat", DEFAULT_SETTINGS["lat"])),
+            "lng": float(data.get("lng", DEFAULT_SETTINGS["lng"])),
+            "location_name": str(
+                data.get("location_name") or DEFAULT_SETTINGS["location_name"]
+            ),
+        }
+    except Exception:
+      pass
+  return dict(DEFAULT_SETTINGS)
 
 
 def save_settings(settings: dict) -> dict:
-    clean = {
-        "lat": float(settings["lat"]),
-        "lng": float(settings["lng"]),
-        "location_name": str(settings["location_name"]).strip()
-        or DEFAULT_SETTINGS["location_name"],
-    }
-    try:
-        CONFIG_FILE.write_text(
-            json.dumps(clean, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
-    except Exception as e:
-        print("CONFIG SAVE WARNING:", e)
-    return clean
+  clean = {
+      "lat": float(settings["lat"]),
+      "lng": float(settings["lng"]),
+      "location_name": str(settings["location_name"]).strip()
+      or DEFAULT_SETTINGS["location_name"],
+  }
+  try:
+    CONFIG_FILE.write_text(
+        json.dumps(clean, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+  except Exception as e:
+    print("CONFIG SAVE WARNING:", e)
+  return clean
 
 
 def record_request(entry: dict) -> None:
-    RECENT_REQUESTS.insert(0, entry)
-    if len(RECENT_REQUESTS) > MAX_REQUEST_LOGS:
-        del RECENT_REQUESTS[MAX_REQUEST_LOGS:]
+  RECENT_REQUESTS.insert(0, entry)
+  if len(RECENT_REQUESTS) > MAX_REQUEST_LOGS:
+    del RECENT_REQUESTS[MAX_REQUEST_LOGS:]
 
 
 CURRENT_SETTINGS = load_settings()
 
 
 class LocationSettingsUpdate(BaseModel):
-    lat: float
-    lng: float
-    location_name: str
+  lat: float
+  lng: float
+  location_name: str
 
 
 class DecryptTestRequest(BaseModel):
-    financial_number: str
-    data_b64: str | None = None
-    lat: float | None = None
-    lng: float | None = None
+  financial_number: str
+  data_b64: str | None = None
+  lat: float | None = None
+  lng: float | None = None
 
 
 def build_encryption_key(financial_number: str) -> str:
-    """
+  """
     يطابق ApiService::_buildEncryptionKey:
     1. عكس النص حرفاً بحرف.
     2. إضافة "hahahah" حتى يصبح الطول 32 حرفاً على الأقل.
     3. اقتصاص أول 64 حرفاً كحد أقصى.
     """
-    reversed_num = (financial_number or "")[::-1]
-    while len(reversed_num) < 32:
-        reversed_num += "hahahah"
-    return reversed_num[:64]
+  reversed_num = (financial_number or "")[::-1]
+  while len(reversed_num) < 32:
+    reversed_num += "hahahah"
+  return reversed_num[:64]
 
 
 def _build_short_json(payload: dict) -> bytes:
-    lat = round(float(payload["lat"]), 1)
-    lng = round(float(payload["lng"]), 1)
-    data = json.dumps({"a": lat, "b": lng}, separators=(",", ":")).encode("utf-8")
-    if len(data) <= 15:
-        return data
-    return json.dumps(
-        {"a": int(round(lat)), "b": int(round(lng))}, separators=(",", ":")
-    ).encode("utf-8")
+  lat = round(float(payload["lat"]), 1)
+  lng = round(float(payload["lng"]), 1)
+  data = json.dumps({"a": lat, "b": lng}, separators=(",", ":")).encode("utf-8")
+  if len(data) <= 15:
+    return data
+  return json.dumps(
+      {"a": int(round(lat)), "b": int(round(lng))}, separators=(",", ":")
+  ).encode("utf-8")
 
 
 def encrypt_remit_data(payload: dict, financial_number: str) -> str:
-    key_str = build_encryption_key(financial_number)
-    key_bytes = key_str.encode("utf-8")[:32]
-    iv = os.urandom(16)
+  key_str = build_encryption_key(financial_number)
+  key_bytes = key_str.encode("utf-8")[:32]
 
-    plain_short = _build_short_json(payload)
-    padder = padding.PKCS7(128).padder()
-    padded_16 = padder.update(plain_short) + padder.finalize()  # 16 bytes
+  # يطابق _decryptData في التطبيق:
+  # bytes.sublist(0, 32) يُنسخ إلى IV، وEncrypted يأخذ bytes.sublist(0, 16)
+  iv_32 = os.urandom(32)
 
-    cipher = Cipher(algorithms.AES(key_bytes), modes.CTR(iv))
-    encryptor = cipher.encryptor()
-    enc_16 = encryptor.update(padded_16) + encryptor.finalize()  # 16 bytes
+  plain_short = _build_short_json(payload)
+  padder = padding.PKCS7(128).padder()
+  padded_16 = padder.update(plain_short) + padder.finalize()  # 16 bytes
 
-    return base64.b64encode(iv + enc_16).decode("utf-8")
+  cipher = Cipher(algorithms.AES(key_bytes), modes.CTR(iv_32))
+  encryptor = cipher.encryptor()
+  enc_16 = encryptor.update(padded_16) + encryptor.finalize()  # 16 bytes
+
+  raw_32 = enc_16 + iv_32[16:32]
+  return base64.b64encode(raw_32).decode("utf-8")
 
 
 def decrypt_remit_data(data_b64: str, financial_number: str) -> dict:
-    raw = base64.b64decode(data_b64.strip())
-    if len(raw) < 32:
-        raise ValueError(f"طول البيانات غير كافٍ: {len(raw)} بايت")
+  raw = base64.b64decode(data_b64.strip())
+  if len(raw) < 32:
+    raise ValueError(f"طول البيانات غير كافٍ: {len(raw)} بايت")
 
-    iv = raw[:16]
-    enc_16 = raw[16:32]
+  iv_32 = raw[:32]
+  enc_16 = raw[:16]
 
-    key_str = build_encryption_key(financial_number)
-    key_bytes = key_str.encode("utf-8")[:32]
+  key_str = build_encryption_key(financial_number)
+  key_bytes = key_str.encode("utf-8")[:32]
 
-    cipher = Cipher(algorithms.AES(key_bytes), modes.CTR(iv))
-    decryptor = cipher.decryptor()
-    padded_16 = decryptor.update(enc_16) + decryptor.finalize()
+  cipher = Cipher(algorithms.AES(key_bytes), modes.CTR(iv_32))
+  decryptor = cipher.decryptor()
+  padded_16 = decryptor.update(enc_16) + decryptor.finalize()
 
-    unpadder = padding.PKCS7(128).unpadder()
-    plain_bytes = unpadder.update(padded_16) + unpadder.finalize()
-    parsed = json.loads(plain_bytes.decode("utf-8"))
-    if isinstance(parsed, dict) and "a" in parsed and "b" in parsed:
-        return {"lat": parsed["a"], "lng": parsed["b"]}
-    return parsed
+  unpadder = padding.PKCS7(128).unpadder()
+  plain_bytes = unpadder.update(padded_16) + unpadder.finalize()
+  parsed = json.loads(plain_bytes.decode("utf-8"))
+  if isinstance(parsed, dict) and "a" in parsed and "b" in parsed:
+    return {"lat": parsed["a"], "lng": parsed["b"]}
+  return parsed
 
 
 @app.get("/")
 def health_check():
-    return {
-        "status": "ok",
-        "service": "check_remit_location1",
-        "admin_url": "/admin",
-        "settings": CURRENT_SETTINGS,
-        "recent_requests_count": len(RECENT_REQUESTS),
-    }
+  return {
+      "status": "ok",
+      "service": "check_remit_location1",
+      "admin_url": "/admin",
+      "settings": CURRENT_SETTINGS,
+      "recent_requests_count": len(RECENT_REQUESTS),
+  }
 
 
 @app.get("/api/settings")
 def get_settings_api():
-    return CURRENT_SETTINGS
+  return CURRENT_SETTINGS
 
 
 @app.post("/api/settings")
 def update_settings_api(payload: LocationSettingsUpdate):
-    global CURRENT_SETTINGS
-    CURRENT_SETTINGS = save_settings(payload.model_dump())
-    return {"status": "saved", "settings": CURRENT_SETTINGS}
+  global CURRENT_SETTINGS
+  CURRENT_SETTINGS = save_settings(payload.model_dump())
+  return {"status": "saved", "settings": CURRENT_SETTINGS}
 
 
 @app.get("/api/requests")
 def get_requests_api():
-    return {"count": len(RECENT_REQUESTS), "requests": RECENT_REQUESTS}
+  return {"count": len(RECENT_REQUESTS), "requests": RECENT_REQUESTS}
 
 
 @app.post("/api/requests/clear")
 def clear_requests_api():
-    RECENT_REQUESTS.clear()
-    return {"status": "cleared"}
+  RECENT_REQUESTS.clear()
+  return {"status": "cleared"}
 
 
 @app.post("/api/test-crypto")
 def test_crypto_api(req: DecryptTestRequest):
-    try:
-        fn = req.financial_number.strip()
-        key_str = build_encryption_key(fn)
-        key_bytes = key_str.encode("utf-8")[:32]
+  try:
+    fn = req.financial_number.strip()
+    key_str = build_encryption_key(fn)
+    key_bytes = key_str.encode("utf-8")[:32]
 
-        if req.data_b64 and req.data_b64.strip():
-            decrypted = decrypt_remit_data(req.data_b64.strip(), fn)
-            return {
-                "ok": True,
-                "mode": "decrypt",
-                "financial_number": fn,
-                "derived_key_32_utf8": key_bytes.decode("utf-8", errors="replace"),
-                "decrypted_payload": decrypted,
-            }
+    if req.data_b64 and req.data_b64.strip():
+      decrypted = decrypt_remit_data(req.data_b64.strip(), fn)
+      return {
+          "ok": True,
+          "mode": "decrypt",
+          "financial_number": fn,
+          "derived_key_32_utf8": key_bytes.decode("utf-8", errors="replace"),
+          "decrypted_payload": decrypted,
+      }
 
-        sample_payload = {
-            "lat": float(req.lat if req.lat is not None else CURRENT_SETTINGS["lat"]),
-            "lng": float(req.lng if req.lng is not None else CURRENT_SETTINGS["lng"]),
-        }
-        token = encrypt_remit_data(sample_payload, fn)
-        decrypted = decrypt_remit_data(token, fn)
-        return {
-            "ok": True,
-            "mode": "encrypt_and_verify",
-            "financial_number": fn,
-            "derived_key_32_utf8": key_bytes.decode("utf-8", errors="replace"),
-            "sample_payload": sample_payload,
-            "encrypted_data": token,
-            "verified_decrypted": decrypted,
-        }
-    except Exception as e:
-        return JSONResponse(
-            status_code=400,
-            content={"ok": False, "error": f"{type(e).__name__}: {e}"},
-        )
+    sample_payload = {
+        "lat": float(
+            req.lat if req.lat is not None else CURRENT_SETTINGS["lat"]
+        ),
+        "lng": float(
+            req.lng if req.lng is not None else CURRENT_SETTINGS["lng"]
+        ),
+    }
+    token = encrypt_remit_data(sample_payload, fn)
+    decrypted = decrypt_remit_data(token, fn)
+    return {
+        "ok": True,
+        "mode": "encrypt_and_verify",
+        "financial_number": fn,
+        "derived_key_32_utf8": key_bytes.decode("utf-8", errors="replace"),
+        "sample_payload": sample_payload,
+        "encrypted_data": token,
+        "verified_decrypted": decrypted,
+    }
+  except Exception as e:
+    return JSONResponse(
+        status_code=400,
+        content={"ok": False, "error": f"{type(e).__name__}: {e}"},
+    )
 
 
 @app.get("/admin", response_class=HTMLResponse)
 def admin_panel():
-    html = """<!DOCTYPE html>
+  html = """<!DOCTYPE html>
 <html lang="ar" dir="rtl">
 <head>
   <meta charset="UTF-8" />
@@ -525,72 +533,70 @@ def admin_panel():
 </body>
 </html>
 """
-    return HTMLResponse(content=html)
+  return HTMLResponse(content=html)
 
 
 @app.api_route("/api/check_remit_location1", methods=["GET", "POST"])
 async def check_remit_location(request: Request):
-    raw_body = await request.body()
-    print("=== INCOMING REQUEST ===")
-    print("METHOD:", request.method)
-    print("HEADERS:", dict(request.headers))
-    print("QUERY PARAMS:", dict(request.query_params))
-    print("RAW BODY:", raw_body.decode("utf-8", errors="replace"))
+  raw_body = await request.body()
+  print("=== INCOMING REQUEST ===")
+  print("METHOD:", request.method)
+  print("HEADERS:", dict(request.headers))
+  print("QUERY PARAMS:", dict(request.query_params))
+  print("RAW BODY:", raw_body.decode("utf-8", errors="replace"))
 
-    financial_number = ""
-    lat = float(CURRENT_SETTINGS["lat"])
-    lng = float(CURRENT_SETTINGS["lng"])
-    location_name = str(CURRENT_SETTINGS["location_name"])
+  financial_number = ""
+  lat = float(CURRENT_SETTINGS["lat"])
+  lng = float(CURRENT_SETTINGS["lng"])
+  location_name = str(CURRENT_SETTINGS["location_name"])
 
-    if request.method == "POST":
-        try:
-            body = json.loads(raw_body.decode("utf-8")) if raw_body else {}
-            if isinstance(body, dict):
-                financial_number = str(body.get("financial_number") or "")
-                if body.get("lat") is not None:
-                    lat = float(body["lat"])
-                if body.get("lng") is not None:
-                    lng = float(body["lng"])
-                if body.get("location_name"):
-                    location_name = str(body["location_name"])
-        except Exception as e:
-            print("BODY PARSE ERROR:", e)
-    else:
-        qp = request.query_params
-        financial_number = str(qp.get("financial_number") or "")
-        if qp.get("lat") is not None:
-            lat = float(qp["lat"])
-        if qp.get("lng") is not None:
-            lng = float(qp["lng"])
-        if qp.get("location_name"):
-            location_name = str(qp["location_name"])
+  if request.method == "POST":
+    try:
+      body = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+      if isinstance(body, dict):
+        financial_number = str(body.get("financial_number") or "")
+        if body.get("lat") is not None:
+          lat = float(body["lat"])
+        if body.get("lng") is not None:
+          lng = float(body["lng"])
+        if body.get("location_name"):
+          location_name = str(body["location_name"])
+    except Exception as e:
+      print("BODY PARSE ERROR:", e)
+  else:
+    qp = request.query_params
+    financial_number = str(qp.get("financial_number") or "")
+    if qp.get("lat") is not None:
+      lat = float(qp["lat"])
+    if qp.get("lng") is not None:
+      lng = float(qp["lng"])
+    if qp.get("location_name"):
+      location_name = str(qp["location_name"])
 
-    inner_data = {
-        "lat": lat,
-        "lng": lng,
-    }
+  inner_data = {
+      "lat": lat,
+      "lng": lng,
+  }
 
-    encrypted_data = encrypt_remit_data(inner_data, financial_number)
+  encrypted_data = encrypt_remit_data(inner_data, financial_number)
 
-    response_payload = {
-        "success": True,
-        "location_name": location_name,
-        "data": encrypted_data,
-        "message": "تم التحقق من الرقم المالي بنجاح",
-    }
+  response_payload = {
+      "success": True,
+      "location_name": location_name,
+      "data": encrypted_data,
+      "message": "تم التحقق من الرقم المالي بنجاح",
+  }
 
-    record_request(
-        {
-            "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
-            "method": request.method,
-            "financial_number": financial_number,
-            "location_name": location_name,
-            "lat": lat,
-            "lng": lng,
-            "user_agent": request.headers.get("user-agent", ""),
-        }
-    )
+  record_request({
+      "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+      "method": request.method,
+      "financial_number": financial_number,
+      "location_name": location_name,
+      "lat": lat,
+      "lng": lng,
+      "user_agent": request.headers.get("user-agent", ""),
+  })
 
-    print("FINANCIAL_NUMBER:", repr(financial_number))
-    print("USING LOCATION:", location_name, lat, lng)
-    return JSONResponse(content=response_payload)
+  print("FINANCIAL_NUMBER:", repr(financial_number))
+  print("USING LOCATION:", location_name, lat, lng)
+  return JSONResponse(content=response_payload)
