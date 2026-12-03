@@ -89,12 +89,6 @@ class DecryptTestRequest(BaseModel):
 
 
 def build_encryption_key(financial_number: str) -> str:
-  """
-    يطابق ApiService::_buildEncryptionKey:
-    1. عكس النص حرفاً بحرف.
-    2. إضافة "hahahah" حتى يصبح الطول 32 حرفاً على الأقل.
-    3. اقتصاص أول 64 حرفاً كحد أقصى.
-    """
   reversed_num = (financial_number or "")[::-1]
   while len(reversed_num) < 32:
     reversed_num += "hahahah"
@@ -116,19 +110,19 @@ def encrypt_remit_data(payload: dict, financial_number: str) -> str:
   key_str = build_encryption_key(financial_number)
   key_bytes = key_str.encode("utf-8")[:32]
 
-  # يطابق _decryptData في التطبيق:
-  # bytes.sublist(0, 32) يُنسخ إلى IV، وEncrypted يأخذ bytes.sublist(0, 16)
-  iv_32 = os.urandom(32)
+  # AES-CTR يتطلب nonce بطول 16 بايت
+  nonce_16 = os.urandom(16)
 
   plain_short = _build_short_json(payload)
   padder = padding.PKCS7(128).padder()
-  padded_16 = padder.update(plain_short) + padder.finalize()  # 16 bytes
+  padded_16 = padder.update(plain_short) + padder.finalize()
 
-  cipher = Cipher(algorithms.AES(key_bytes), modes.CTR(iv_32))
+  cipher = Cipher(algorithms.AES(key_bytes), modes.CTR(nonce_16))
   encryptor = cipher.encryptor()
-  enc_16 = encryptor.update(padded_16) + encryptor.finalize()  # 16 bytes
+  enc_16 = encryptor.update(padded_16) + encryptor.finalize()
 
-  raw_32 = enc_16 + iv_32[16:32]
+  # ناتج بطول 32 بايت ليتوافق مع sublist(0, 32) و sublist(0, 16) في التطبيق
+  raw_32 = enc_16 + nonce_16
   return base64.b64encode(raw_32).decode("utf-8")
 
 
@@ -137,13 +131,13 @@ def decrypt_remit_data(data_b64: str, financial_number: str) -> dict:
   if len(raw) < 32:
     raise ValueError(f"طول البيانات غير كافٍ: {len(raw)} بايت")
 
-  iv_32 = raw[:32]
   enc_16 = raw[:16]
+  nonce_16 = raw[16:32]
 
   key_str = build_encryption_key(financial_number)
   key_bytes = key_str.encode("utf-8")[:32]
 
-  cipher = Cipher(algorithms.AES(key_bytes), modes.CTR(iv_32))
+  cipher = Cipher(algorithms.AES(key_bytes), modes.CTR(nonce_16))
   decryptor = cipher.decryptor()
   padded_16 = decryptor.update(enc_16) + decryptor.finalize()
 
@@ -539,12 +533,6 @@ def admin_panel():
 @app.api_route("/api/check_remit_location1", methods=["GET", "POST"])
 async def check_remit_location(request: Request):
   raw_body = await request.body()
-  print("=== INCOMING REQUEST ===")
-  print("METHOD:", request.method)
-  print("HEADERS:", dict(request.headers))
-  print("QUERY PARAMS:", dict(request.query_params))
-  print("RAW BODY:", raw_body.decode("utf-8", errors="replace"))
-
   financial_number = ""
   lat = float(CURRENT_SETTINGS["lat"])
   lng = float(CURRENT_SETTINGS["lng"])
@@ -573,11 +561,7 @@ async def check_remit_location(request: Request):
     if qp.get("location_name"):
       location_name = str(qp["location_name"])
 
-  inner_data = {
-      "lat": lat,
-      "lng": lng,
-  }
-
+  inner_data = {"lat": lat, "lng": lng}
   encrypted_data = encrypt_remit_data(inner_data, financial_number)
 
   response_payload = {
@@ -597,6 +581,4 @@ async def check_remit_location(request: Request):
       "user_agent": request.headers.get("user-agent", ""),
   })
 
-  print("FINANCIAL_NUMBER:", repr(financial_number))
-  print("USING LOCATION:", location_name, lat, lng)
   return JSONResponse(content=response_payload)
