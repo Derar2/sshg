@@ -102,56 +102,36 @@ def build_encryption_key(financial_number: str) -> str:
 
 
 def _build_short_json(payload: dict) -> bytes:
-    """
-    يبني JSON سليماً بطول 15 بايت أو أقل ليصبح بعد حشو PKCS7 (128-bit) بطول 16 بايت بالضبط.
-    """
     lat = round(float(payload["lat"]), 1)
     lng = round(float(payload["lng"]), 1)
-
-    for candidate in (
-        {"lat": lat, "lng": lng},
-        {"a": lat, "b": lng},
-        {
-            "x": int(round(float(payload["lat"]))),
-            "y": int(round(float(payload["lng"]))),
-        },
-    ):
-        raw = json.dumps(candidate, separators=(",", ":"), ensure_ascii=False).encode(
-            "utf-8"
-        )
-        if len(raw) <= 15:
-            return raw
-
-    return b'{"x":15,"y":45}'
+    data = json.dumps({"a": lat, "b": lng}, separators=(",", ":")).encode("utf-8")
+    if len(data) <= 15:
+        return data
+    return json.dumps(
+        {"a": int(round(lat)), "b": int(round(lng))}, separators=(",", ":")
+    ).encode("utf-8")
 
 
 def encrypt_remit_data(payload: dict, financial_number: str) -> str:
-    """
-    يولّد 32 بايت (iv 16 بايت + ciphertext 16 بايت) بحيث:
-    - sublist(0, 16) = iv
-    - sublist(0, 32) يحتوي على iv متبوعاً بالـ 16 بايت المشفرة
-    """
     key_str = build_encryption_key(financial_number)
     key_bytes = key_str.encode("utf-8")[:32]
     iv = os.urandom(16)
 
     plain_short = _build_short_json(payload)
     padder = padding.PKCS7(128).padder()
-    padded_16 = padder.update(plain_short) + padder.finalize()
+    padded_16 = padder.update(plain_short) + padder.finalize()  # 16 bytes
 
     cipher = Cipher(algorithms.AES(key_bytes), modes.CTR(iv))
     encryptor = cipher.encryptor()
-    enc_16 = (encryptor.update(padded_16) + encryptor.finalize())[:16]
+    enc_16 = encryptor.update(padded_16) + encryptor.finalize()  # 16 bytes
+
     return base64.b64encode(iv + enc_16).decode("utf-8")
 
 
 def decrypt_remit_data(data_b64: str, financial_number: str) -> dict:
-    """
-    يفك 32 بايت (iv 16 بايت + ciphertext 16 بايت) للتحقق من صحتها.
-    """
     raw = base64.b64decode(data_b64.strip())
     if len(raw) < 32:
-        raise ValueError(f"طول البيانات غير كافٍ: {len(raw)} بايت (المطلوب 32)")
+        raise ValueError(f"طول البيانات غير كافٍ: {len(raw)} بايت")
 
     iv = raw[:16]
     enc_16 = raw[16:32]
@@ -165,14 +145,10 @@ def decrypt_remit_data(data_b64: str, financial_number: str) -> dict:
 
     unpadder = padding.PKCS7(128).unpadder()
     plain_bytes = unpadder.update(padded_16) + unpadder.finalize()
-    parsed = json.loads(plain_bytes.decode("utf-8").strip())
-    if isinstance(parsed, dict):
-        if "a" in parsed and "b" in parsed:
-            return {"lat": parsed["a"], "lng": parsed["b"]}
-        if "x" in parsed and "y" in parsed:
-            return {"lat": parsed["x"], "lng": parsed["y"]}
-        return parsed
-    return {"raw": parsed}
+    parsed = json.loads(plain_bytes.decode("utf-8"))
+    if isinstance(parsed, dict) and "a" in parsed and "b" in parsed:
+        return {"lat": parsed["a"], "lng": parsed["b"]}
+    return parsed
 
 
 @app.get("/")
