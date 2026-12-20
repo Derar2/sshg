@@ -1,6 +1,6 @@
 import sqlite3
 from typing import Optional
-from fastapi import FastAPI, Header
+from fastapi import FastAPI, Header, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
@@ -46,6 +46,45 @@ class DeviceRegister(BaseModel):
 class DeviceAction(BaseModel):
     id: int
     name: Optional[str] = None
+
+class DeviceBulkRegister(BaseModel):
+    data: list[dict]
+    message: Optional[str] = None
+    is_success: Optional[bool] = True
+
+
+def upsert_device(conn, dev: dict):
+    """
+    يدمج جهازاً واحداً في قاعدة البيانات.
+    يقبل المفاتيح: id, name, deviceId/device_id, serialNumber/serial,
+    is_default/isDefault, is_active.
+    """
+    device_id = dev.get("deviceId") or dev.get("device_id")
+    if not device_id:
+        return None
+
+    name = dev.get("name") or "بدون اسم"
+    serial = dev.get("serialNumber") or dev.get("serial") or "-"
+    is_default = 1 if (dev.get("is_default") or dev.get("isDefault")) else 0
+    is_active = 1 if dev.get("is_active", True) is not False else 0
+
+    existing = conn.execute(
+        "SELECT * FROM devices WHERE deviceId = ?", (device_id,)
+    ).fetchone()
+
+    if existing:
+        conn.execute(
+            "UPDATE devices SET name = ?, serialNumber = ?, is_default = ?, is_active = ? WHERE deviceId = ?",
+            (name, serial, is_default, is_active, device_id),
+        )
+        return existing["id"]
+
+    cur = conn.execute(
+        "INSERT INTO devices (name, deviceId, serialNumber, is_default, is_active) VALUES (?, ?, ?, ?, ?)",
+        (name, device_id, serial, is_default, is_active),
+    )
+    return cur.lastrowid
+
 
 # ==========================================
 # 1. واجهة لوحة التحكم المدمجة (HTML + CSS + JS)
@@ -188,7 +227,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     </div>
   </div>
 
-  <!-- شريط إعدادات الاتصال -->
   <div class="config-panel">
     <div class="field-group">
       <label>رابط الخادم (Base URL - تلقائي)</label>
@@ -210,7 +248,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
   <div id="statusBar" class="status-bar"></div>
 
-  <!-- بطاقات الإحصائيات -->
   <div class="stats-grid">
     <div class="stat-card">
       <div class="label">إجمالي الأجهزة المسجلة</div>
@@ -226,7 +263,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     </div>
   </div>
 
-  <!-- جدول عرض الأجهزة والمعرّفات -->
   <div class="card">
     <table>
       <thead>
@@ -246,7 +282,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     </table>
   </div>
 
-  <!-- استيراد JSON يدوياً -->
   <details class="panel-box">
     <summary>لصق استجابة JSON يدوياً لعرضها في الجدول فوراً</summary>
     <textarea id="manualJsonInput" class="json-input" placeholder='{"is_success": true, "message": "OK", "data": [{"id": 101, "name": "My Phone", "deviceId": "...", "is_default": true}]}'></textarea>
@@ -255,7 +290,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     </div>
   </details>
 
-  <!-- عارض استجابة JSON الخام -->
   <details class="panel-box">
     <summary>عرض استجابة الخادم الخام (Raw JSON Response)</summary>
     <pre id="rawJsonOutput">{}</pre>
@@ -284,7 +318,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   };
 
   function initConfig() {
-    // يلتقط رابط الخادم الحالي تلقائياً (مثل https://sshg.onrender.com)
     const defaultOrigin = window.location.origin;
     const savedHost = localStorage.getItem("qtb_base_host");
     const savedToken = localStorage.getItem("qtb_token");
@@ -536,7 +569,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 # 2. مسارات الخادم (API Endpoints)
 # ==========================================
 
-# المسار الرئيسي يعرض صفحة لوحة التحكم مباشرة
 @app.get("/", response_class=HTMLResponse)
 def serve_dashboard():
     return HTMLResponse(content=DASHBOARD_HTML)
@@ -582,6 +614,86 @@ def register_device(item: DeviceRegister, authorization: Optional[str] = Header(
         )
         conn.commit()
         return {"is_success": True, "message": "تم تسجيل الجهاز بنجاح", "data": {"id": cur.lastrowid}}
+
+@app.post("/api/v1/account/devices/bulk")
+def bulk_register_devices(payload: DeviceBulkRegister):
+    """
+    يستقبل استجابة API كاملة (is_success/message/data) ويدمج كل الأجهزة.
+    هذا هو الـ endpoint الذي يرسل إليه سكربت Frida البيانات المعترضة.
+    """
+    data = payload.data or []
+    if not isinstance(data, list):
+        return {"is_success": False, "message": "data يجب أن تكون مصفوفة"}
+
+    inserted = 0
+    updated = 0
+    with get_db() as conn:
+        for dev in data:
+            if not isinstance(dev, dict):
+                continue
+            device_id = dev.get("deviceId") or dev.get("device_id")
+            if not device_id:
+                continue
+            exists = conn.execute(
+                "SELECT id FROM devices WHERE deviceId = ?", (device_id,)
+            ).fetchone()
+            upsert_device(conn, dev)
+            if exists:
+                updated += 1
+            else:
+                inserted += 1
+        conn.commit()
+
+    return {
+        "is_success": True,
+        "message": f"تم استقبال {len(data)} جهاز (جديد: {inserted}، محدّث: {updated})",
+        "data": {"inserted": inserted, "updated": updated, "total": len(data)},
+    }
+
+@app.post("/api/v1/account/devices/raw")
+async def raw_register_devices(request: Request):
+    """
+    يستقبل أي JSON خام (استجابة API كما هي) ويحاول استخراج data منه.
+    مفيد إذا كان السكربت يرسل الاستجابة كاملة دون تعديل.
+    """
+    try:
+        body = await request.json()
+    except Exception as e:
+        return {"is_success": False, "message": f"JSON غير صالح: {e}"}
+
+    if isinstance(body, dict):
+        data = body.get("data") or body.get("devices") or []
+        if not isinstance(data, list):
+            data = [data] if data else []
+    elif isinstance(body, list):
+        data = body
+    else:
+        return {"is_success": False, "message": "شكل JSON غير مدعوم"}
+
+    inserted = 0
+    updated = 0
+    with get_db() as conn:
+        for dev in data:
+            if not isinstance(dev, dict):
+                continue
+            device_id = dev.get("deviceId") or dev.get("device_id")
+            if not device_id:
+                continue
+            exists = conn.execute(
+                "SELECT id FROM devices WHERE deviceId = ?", (device_id,)
+            ).fetchone()
+            upsert_device(conn, dev)
+            if exists:
+                updated += 1
+            else:
+                inserted += 1
+        conn.commit()
+
+    return {
+        "is_success": True,
+        "message": f"تم استقبال {len(data)} جهاز (جديد: {inserted}، محدّث: {updated})",
+        "data": {"inserted": inserted, "updated": updated, "total": len(data)},
+    }
 
 @app.post("/api/v1/account/device/rename")
 def rename_device(body: DeviceAction):
