@@ -1,193 +1,10 @@
-import os
-import hashlib
-import secrets
-from datetime import datetime, timedelta
-from typing import Optional
-
-from fastapi import FastAPI, Depends, Header, HTTPException, status
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse
-from pydantic import BaseModel, Field
-from sqlalchemy import (
-    create_engine,
-    Column,
-    Integer,
-    String,
-    Boolean,
-    DateTime,
-    ForeignKey,
-    UniqueConstraint,
-)
-from sqlalchemy.orm import declarative_base, sessionmaker, Session, relationship
-
-# ==========================================
-# 1. إعداد قاعدة البيانات
-# ==========================================
-DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./devices_auth.db")
-if DATABASE_URL.startswith("postgres://"):
-    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
-
-connect_args = {"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {}
-engine = create_engine(DATABASE_URL, connect_args=connect_args)
-SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
-Base = declarative_base()
-
-
-# ==========================================
-# 2. جداول قاعدة البيانات (Models)
-# ==========================================
-class User(Base):
-    __tablename__ = "users"
-
-    id = Column(Integer, primary_key=True, index=True)
-    phone = Column(String(25), unique=True, index=True, nullable=False)
-    password_hash = Column(String(128), nullable=False)
-    otp_code = Column(String(10), nullable=True)
-    otp_expires_at = Column(DateTime, nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow)
-
-    devices = relationship("UserDevice", back_populates="user", cascade="all, delete-orphan")
-
-
-class UserDevice(Base):
-    __tablename__ = "user_devices"
-
-    id = Column(Integer, primary_key=True, index=True)
-    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
-    device_uuid = Column(String(128), index=True, nullable=False)
-    device_token_hash = Column(String(128), nullable=False)
-    device_name = Column(String(100), default="Unknown Device")
-    device_brand = Column(String(64), nullable=True)
-    device_os = Column(String(64), nullable=True)
-    is_physical = Column(Boolean, default=True)
-    is_active = Column(Boolean, default=False)
-    is_default = Column(Boolean, default=False)
-    last_login = Column(DateTime, nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow)
-
-    user = relationship("User", back_populates="devices")
-
-    __table_args__ = (
-        UniqueConstraint("user_id", "device_uuid", name="uq_user_device_uuid"),
-    )
-
-
-Base.metadata.create_all(bind=engine)
-
-
-# ==========================================
-# 3. تهيئة تطبيق FastAPI
-# ==========================================
-app = FastAPI(
-    title="Device-Bound Authentication & Management API",
-    version="1.1.0",
-)
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-
-def get_db():
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
-
-
-def hash_value(raw: str) -> str:
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
-
-
-def generate_otp() -> str:
-    return f"{secrets.randbelow(900000) + 100000}"
-
-
-# ==========================================
-# 4. نماذج الطلبات (Schemas)
-# ==========================================
-class RegisterRequest(BaseModel):
-    phone: str = Field(..., min_length=6, max_length=25)
-    password: str = Field(..., min_length=6)
-    device_name: str = "Unknown Device"
-
-
-class LoginRequest(BaseModel):
-    phone: str
-    password: str
-    device_name: str = "Unknown Device"
-
-
-class OtpVerifyRequest(BaseModel):
-    phone: str
-    otp_code: str
-
-
-class ChangePasswordRequest(BaseModel):
-    old_password: str
-    new_password: str = Field(..., min_length=6)
-
-
-class RenameDeviceRequest(BaseModel):
-    device_id: int
-    device_name: str = Field(..., min_length=1, max_length=100)
-
-
-class DefaultDeviceRequest(BaseModel):
-    target_device_id: int
-
-
-# ==========================================
-# 5. طبقة التحقق من الجهاز الموثق
-# ==========================================
-def get_verified_device(
-    x_device_uuid: str = Header(..., alias="x-device-uuid"),
-    x_device_token: str = Header(..., alias="x-device-token"),
-    db: Session = Depends(get_db),
-) -> UserDevice:
-    token_hashed = hash_value(x_device_token)
-    device = (
-        db.query(UserDevice)
-        .filter(
-            UserDevice.device_uuid == x_device_uuid,
-            UserDevice.device_token_hash == token_hashed,
-            UserDevice.is_active.is_(True),
-        )
-        .first()
-    )
-    if not device:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Unverified or inactive device. Please verify via OTP.",
-        )
-    return device
-
-
-# ==========================================
-# 6. مسار فحص الخادم + صفحة التحكم HTML
-# ==========================================
-@app.get("/")
-def root():
-    return {
-        "status": "online",
-        "service": "Device Binding & Auth API",
-        "dashboard": "/dashboard",
-        "docs": "/docs",
-    }
-
-
 DASHBOARD_HTML = """
 <!DOCTYPE html>
 <html lang="ar" dir="rtl">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>لوحة إدارة الأجهزة والمصادقة</title>
+  <title>لوحة إدارة الأجهزة المرتبطة</title>
   <style>
     :root {
       --bg: #0f172a;
@@ -206,7 +23,7 @@ DASHBOARD_HTML = """
       margin: 0; padding: 20px; background: var(--bg); color: var(--text);
       line-height: 1.6;
     }
-    .container { max-width: 960px; margin: 0 auto; }
+    .container { max-width: 1100px; margin: 0 auto; }
     header {
       display: flex; justify-content: space-between; align-items: center;
       flex-wrap: wrap; gap: 12px; margin-bottom: 24px;
@@ -215,6 +32,7 @@ DASHBOARD_HTML = """
     h1 { margin: 0; font-size: 1.4rem; }
     .badge {
       padding: 4px 10px; border-radius: 999px; font-size: 0.78rem; font-weight: 600;
+      display: inline-block;
     }
     .badge-green { background: rgba(16, 185, 129, 0.15); color: #34d399; }
     .badge-yellow { background: rgba(245, 158, 11, 0.15); color: #fbbf24; }
@@ -233,8 +51,8 @@ DASHBOARD_HTML = """
       margin-bottom: 12px; font-size: 0.95rem;
     }
     button {
-      padding: 9px 14px; border: none; border-radius: 8px; cursor: pointer;
-      font-weight: 600; font-size: 0.88rem; transition: 0.2s;
+      padding: 8px 13px; border: none; border-radius: 8px; cursor: pointer;
+      font-weight: 600; font-size: 0.85rem; transition: 0.2s;
     }
     .btn-primary { background: var(--primary); color: white; }
     .btn-primary:hover { background: var(--primary-hover); }
@@ -242,22 +60,27 @@ DASHBOARD_HTML = """
     .btn-warning { background: var(--warning); color: #451a03; }
     .btn-danger { background: var(--danger); color: white; }
     .btn-outline { background: transparent; border: 1px solid var(--border); color: var(--text); }
-    .btn-sm { padding: 6px 10px; font-size: 0.8rem; }
+    .btn-sm { padding: 5px 9px; font-size: 0.78rem; }
     .alert {
       padding: 12px 16px; border-radius: 8px; margin-bottom: 16px; display: none;
       font-size: 0.9rem;
     }
     .alert-info { background: rgba(59, 130, 246, 0.15); border: 1px solid #3b82f6; color: #93c5fd; }
     .alert-err { background: rgba(239, 68, 68, 0.15); border: 1px solid #ef4444; color: #fca5a5; }
-    table { width: 100%; border-collapse: collapse; margin-top: 10px; }
+    table { width: 100%; border-collapse: collapse; margin-top: 12px; }
     th, td {
       padding: 12px 10px; text-align: right; border-bottom: 1px solid var(--border);
-      font-size: 0.9rem;
+      font-size: 0.88rem; vertical-align: middle;
     }
     th { color: var(--muted); font-weight: 600; }
     .actions { display: flex; flex-wrap: wrap; gap: 6px; }
-    code {
-      background: #0f172a; padding: 2px 6px; border-radius: 4px; font-size: 0.82rem; color: #38bdf8;
+    .uuid-box {
+      display: inline-flex; align-items: center; gap: 6px;
+      background: #0f172a; border: 1px solid var(--border);
+      padding: 4px 8px; border-radius: 6px; direction: ltr;
+    }
+    .uuid-box code {
+      color: #38bdf8; font-size: 0.8rem; word-break: break-all; user-select: all;
     }
     .hidden { display: none; }
   </style>
@@ -267,9 +90,10 @@ DASHBOARD_HTML = """
   <header>
     <div>
       <h1>🛡️ لوحة التحكم في الأجهزة المرتبطة</h1>
-      <small style="color: var(--muted);">UUID الحالي: <code id="currentUuidDisplay">...</code></small>
+      <small style="color: var(--muted);">المعرّف الفريد لهذا المتصفح (UUID): <code id="currentUuidDisplay" style="color:#38bdf8;">...</code></small>
     </div>
-    <div>
+    <div style="display:flex; gap:8px;">
+      <span id="devicesCountBadge" class="badge badge-blue">الأجهزة: 0</span>
       <button class="btn-outline btn-sm" onclick="logout()">تسجيل الخروج</button>
     </div>
   </header>
@@ -295,7 +119,7 @@ DASHBOARD_HTML = """
     <div class="card">
       <h3 style="margin-top:0;">التحقق من الجهاز عبر OTP</h3>
       <p style="font-size:0.85rem; color:var(--muted);">
-        إذا كان هذا الجهاز جديداً أو غير مفعّل، أدخل رمز التحقق المرسل لتفعيل الجلسة:
+        أدخل رمز التحقق لتفعيل هذا الجهاز وعرض جميع الأجهزة المرتبطة بحسابك:
       </p>
       <label>رمز التحقق (6 أرقام)</label>
       <input type="text" id="otpInput" placeholder="123456" />
@@ -303,10 +127,10 @@ DASHBOARD_HTML = """
     </div>
   </div>
 
-  <!-- قسم إدارة الأجهزة -->
+  <!-- قسم عرض الأجهزة المرتبطة ومعرفاتها الفريدة -->
   <div id="devicesSection" class="card hidden">
     <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
-      <h3 style="margin:0;">📱 الأجهزة المرتبطة بالحساب</h3>
+      <h3 style="margin:0;">📱 أسماء الأجهزة المرتبطة ومعرّفاتها الفريدة (UUID)</h3>
       <button class="btn-primary btn-sm" onclick="loadDevices()">🔄 تحديث القائمة</button>
     </div>
     <div style="overflow-x:auto;">
@@ -315,7 +139,7 @@ DASHBOARD_HTML = """
           <tr>
             <th>#</th>
             <th>اسم الجهاز</th>
-            <th>المعرّف (UUID)</th>
+            <th>المعرّف الفريد (x-device-uuid)</th>
             <th>الحالة</th>
             <th>الصلاحية</th>
             <th>الإجراءات</th>
@@ -328,7 +152,6 @@ DASHBOARD_HTML = """
 </div>
 
 <script>
-  // توليد أو استرجاع UUID ثابت للمتصفح
   let deviceUuid = localStorage.getItem('x-device-uuid');
   if (!deviceUuid) {
     deviceUuid = 'web-' + crypto.randomUUID();
@@ -341,6 +164,11 @@ DASHBOARD_HTML = """
     box.textContent = msg;
     box.className = 'alert ' + (isError ? 'alert-err' : 'alert-info');
     box.style.display = 'block';
+  }
+
+  function copyUuid(uuidText) {
+    navigator.clipboard.writeText(uuidText);
+    showAlert('تم نسخ المعرّف الفريد للجهاز: ' + uuidText);
   }
 
   function getHeaders() {
@@ -425,29 +253,38 @@ DASHBOARD_HTML = """
       }
 
       document.getElementById('devicesSection').classList.remove('hidden');
+      document.getElementById('devicesCountBadge').textContent = `الأجهزة: ${data.devices.length}`;
       const tbody = document.getElementById('devicesTableBody');
       tbody.innerHTML = '';
 
-      data.devices.forEach(dev => {
+      data.devices.forEach((dev, index) => {
         const statusBadge = dev.is_active
           ? '<span class="badge badge-green">مفعّل</span>'
           : '<span class="badge badge-red">موقوف</span>';
         const roleBadge = dev.is_default
           ? '<span class="badge badge-blue">افتراضي (رئيسي)</span>'
           : '<span class="badge badge-yellow">فرعي</span>';
-        const currentTag = dev.is_current ? ' <strong>(هذا الجهاز)</strong>' : '';
+        const currentTag = dev.is_current ? ' <span class="badge badge-green">هذا الجهاز</span>' : '';
 
         const tr = document.createElement('tr');
         tr.innerHTML = `
-          <td>${dev.id}</td>
-          <td>${dev.device_name}${currentTag}<br><small style="color:var(--muted)">${dev.device_brand || ''} ${dev.device_os || ''}</small></td>
-          <td><code>${dev.device_uuid.slice(0, 14)}...</code></td>
+          <td>${index + 1}</td>
+          <td>
+            <strong style="font-size:0.95rem;">${dev.device_name}</strong>${currentTag}<br>
+            <small style="color:var(--muted)">${dev.device_brand || 'جهاز'} • ${dev.device_os || ''}</small>
+          </td>
+          <td>
+            <div class="uuid-box">
+              <code>${dev.device_uuid}</code>
+              <button class="btn-outline btn-sm" onclick="copyUuid('${dev.device_uuid}')">نسخ</button>
+            </div>
+          </td>
           <td>${statusBadge}</td>
           <td>${roleBadge}</td>
           <td class="actions">
             ${!dev.is_active ? `<button class="btn-success btn-sm" onclick="deviceCmd('/api/v1/account/device/activate?device_id=${dev.id}')">تفعيل</button>` : ''}
             ${dev.is_active && !dev.is_current ? `<button class="btn-warning btn-sm" onclick="deviceCmd('/api/v1/account/device/deactivate?device_id=${dev.id}')">إيقاف</button>` : ''}
-            ${dev.is_active && !dev.is_default ? `<button class="btn-primary btn-sm" onclick="setDefault(${dev.id})">تعيين كافتراضي</button>` : ''}
+            ${dev.is_active && !dev.is_default ? `<button class="btn-primary btn-sm" onclick="setDefault(${dev.id})">افتراضي</button>` : ''}
             <button class="btn-outline btn-sm" onclick="renameDevice(${dev.id}, '${dev.device_name}')">تسمية</button>
             ${!dev.is_current ? `<button class="btn-danger btn-sm" onclick="deleteDevice(${dev.id})">حذف</button>` : ''}
           </td>
@@ -511,7 +348,6 @@ DASHBOARD_HTML = """
     showAlert('تم تسجيل الخروج من الجلسة الحالية');
   }
 
-  // محاولة تحميل الأجهزة تلقائياً عند فتح الصفحة إذا كان هناك توكن محفوظ
   window.onload = () => {
     const savedPhone = localStorage.getItem('last-phone');
     if (savedPhone) document.getElementById('phoneInput').value = savedPhone;
@@ -521,367 +357,3 @@ DASHBOARD_HTML = """
 </body>
 </html>
 """
-
-
-@app.get("/dashboard", response_class=HTMLResponse)
-def control_panel():
-    return HTMLResponse(content=DASHBOARD_HTML)
-
-
-# ==========================================
-# 7. مسارات المصادقة (/api/v1/auth/...)
-# ==========================================
-@app.post("/api/v1/auth/registerV2")
-def register_v2(
-    payload: RegisterRequest,
-    x_device_uuid: str = Header(..., alias="x-device-uuid"),
-    x_device_brand: Optional[str] = Header(None, alias="x-device-brand"),
-    x_device_os: Optional[str] = Header(None, alias="x-device-os"),
-    x_device_is_physical: Optional[bool] = Header(True, alias="x-device-is-physical"),
-    db: Session = Depends(get_db),
-):
-    existing = db.query(User).filter(User.phone == payload.phone).first()
-    if existing:
-        raise HTTPException(status_code=400, detail="Phone number already registered")
-
-    otp = generate_otp()
-    new_user = User(
-        phone=payload.phone,
-        password_hash=hash_value(payload.password),
-        otp_code=otp,
-        otp_expires_at=datetime.utcnow() + timedelta(minutes=5),
-    )
-    db.add(new_user)
-    db.flush()
-
-    raw_token = secrets.token_urlsafe(32)
-    first_device = UserDevice(
-        user_id=new_user.id,
-        device_uuid=x_device_uuid,
-        device_token_hash=hash_value(raw_token),
-        device_name=payload.device_name,
-        device_brand=x_device_brand,
-        device_os=x_device_os,
-        is_physical=bool(x_device_is_physical),
-        is_active=False,
-        is_default=True,
-    )
-    db.add(first_device)
-    db.commit()
-
-    return {
-        "status": "otp_required",
-        "message": "Account created. Please verify your device via OTP.",
-        "x-device-token": raw_token,
-        "debug_otp": otp,
-    }
-
-
-@app.post("/api/v1/auth/login")
-def login(
-    payload: LoginRequest,
-    x_device_uuid: str = Header(..., alias="x-device-uuid"),
-    x_device_brand: Optional[str] = Header(None, alias="x-device-brand"),
-    x_device_os: Optional[str] = Header(None, alias="x-device-os"),
-    x_device_is_physical: Optional[bool] = Header(True, alias="x-device-is-physical"),
-    db: Session = Depends(get_db),
-):
-    user = db.query(User).filter(User.phone == payload.phone).first()
-    if not user or user.password_hash != hash_value(payload.password):
-        raise HTTPException(status_code=401, detail="Invalid phone or password")
-
-    device = (
-        db.query(UserDevice)
-        .filter(
-            UserDevice.user_id == user.id,
-            UserDevice.device_uuid == x_device_uuid,
-        )
-        .first()
-    )
-
-    new_token = secrets.token_urlsafe(32)
-
-    if device and device.is_active:
-        device.device_token_hash = hash_value(new_token)
-        device.last_login = datetime.utcnow()
-        db.commit()
-        return {
-            "status": "authenticated",
-            "x-device-token": new_token,
-            "is_default": device.is_default,
-            "device_id": device.id,
-        }
-
-    otp = generate_otp()
-    user.otp_code = otp
-    user.otp_expires_at = datetime.utcnow() + timedelta(minutes=5)
-
-    if not device:
-        device = UserDevice(
-            user_id=user.id,
-            device_uuid=x_device_uuid,
-            device_token_hash=hash_value(new_token),
-            device_name=payload.device_name,
-            device_brand=x_device_brand,
-            device_os=x_device_os,
-            is_physical=bool(x_device_is_physical),
-            is_active=False,
-            is_default=False,
-        )
-        db.add(device)
-    else:
-        device.device_token_hash = hash_value(new_token)
-
-    db.commit()
-    return {
-        "status": "verify_device_required",
-        "message": "New or unverified device detected. Verify with OTP.",
-        "x-device-token": new_token,
-        "debug_otp": otp,
-    }
-
-
-@app.post("/api/v1/auth/verify-by-otp")
-def verify_by_otp(
-    payload: OtpVerifyRequest,
-    x_device_uuid: str = Header(..., alias="x-device-uuid"),
-    db: Session = Depends(get_db),
-):
-    user = db.query(User).filter(User.phone == payload.phone).first()
-    if not user or not user.otp_code:
-        raise HTTPException(status_code=400, detail="No pending OTP verification")
-
-    if user.otp_expires_at and datetime.utcnow() > user.otp_expires_at:
-        raise HTTPException(status_code=400, detail="OTP code has expired")
-
-    if user.otp_code != payload.otp_code:
-        raise HTTPException(status_code=400, detail="Invalid OTP code")
-
-    device = (
-        db.query(UserDevice)
-        .filter(
-            UserDevice.user_id == user.id,
-            UserDevice.device_uuid == x_device_uuid,
-        )
-        .first()
-    )
-    if not device:
-        raise HTTPException(status_code=404, detail="Device record not found")
-
-    verified_token = secrets.token_urlsafe(32)
-    device.is_active = True
-    device.device_token_hash = hash_value(verified_token)
-    device.last_login = datetime.utcnow()
-    user.otp_code = None
-    user.otp_expires_at = None
-
-    db.commit()
-    return {
-        "status": "device_verified",
-        "x-device-token": verified_token,
-        "is_default": device.is_default,
-    }
-
-
-@app.post("/api/v1/auth/change-password")
-def change_password(
-    payload: ChangePasswordRequest,
-    current_device: UserDevice = Depends(get_verified_device),
-    db: Session = Depends(get_db),
-):
-    user = db.query(User).filter(User.id == current_device.user_id).first()
-    if not user or user.password_hash != hash_value(payload.old_password):
-        raise HTTPException(status_code=400, detail="Incorrect old password")
-
-    user.password_hash = hash_value(payload.new_password)
-
-    other_devices = (
-        db.query(UserDevice)
-        .filter(
-            UserDevice.user_id == user.id,
-            UserDevice.id != current_device.id,
-        )
-        .all()
-    )
-    for dev in other_devices:
-        dev.is_active = False
-
-    db.commit()
-    return {
-        "status": "password_updated",
-        "other_devices_deactivated": len(other_devices),
-    }
-
-
-# ==========================================
-# 8. مسارات إدارة الأجهزة (/api/v1/account/devices/...)
-# ==========================================
-@app.get("/api/v1/account/devices")
-def list_devices(
-    current_device: UserDevice = Depends(get_verified_device),
-    db: Session = Depends(get_db),
-):
-    devices = (
-        db.query(UserDevice)
-        .filter(UserDevice.user_id == current_device.user_id)
-        .order_by(UserDevice.is_default.desc(), UserDevice.id.asc())
-        .all()
-    )
-    return {
-        "devices": [
-            {
-                "id": d.id,
-                "device_uuid": d.device_uuid,
-                "device_name": d.device_name,
-                "device_brand": d.device_brand,
-                "device_os": d.device_os,
-                "is_physical": d.is_physical,
-                "is_active": d.is_active,
-                "is_default": d.is_default,
-                "is_current": d.id == current_device.id,
-                "last_login": d.last_login.isoformat() if d.last_login else None,
-            }
-            for d in devices
-        ]
-    }
-
-
-@app.post("/api/v1/account/device/activate")
-def activate_device(
-    device_id: int,
-    current_device: UserDevice = Depends(get_verified_device),
-    db: Session = Depends(get_db),
-):
-    if not current_device.is_default:
-        raise HTTPException(
-            status_code=403,
-            detail="Only the default device can activate other devices",
-        )
-
-    target = (
-        db.query(UserDevice)
-        .filter(
-            UserDevice.id == device_id,
-            UserDevice.user_id == current_device.user_id,
-        )
-        .first()
-    )
-    if not target:
-        raise HTTPException(status_code=404, detail="Device not found")
-
-    target.is_active = True
-    db.commit()
-    return {"status": "device_activated", "device_id": target.id}
-
-
-@app.post("/api/v1/account/device/deactivate")
-def deactivate_device(
-    device_id: int,
-    current_device: UserDevice = Depends(get_verified_device),
-    db: Session = Depends(get_db),
-):
-    if not current_device.is_default:
-        raise HTTPException(
-            status_code=403,
-            detail="Only the default device can deactivate other devices",
-        )
-    if device_id == current_device.id:
-        raise HTTPException(status_code=400, detail="Cannot deactivate current default device")
-
-    target = (
-        db.query(UserDevice)
-        .filter(
-            UserDevice.id == device_id,
-            UserDevice.user_id == current_device.user_id,
-        )
-        .first()
-    )
-    if not target:
-        raise HTTPException(status_code=404, detail="Device not found")
-
-    target.is_active = False
-    db.commit()
-    return {"status": "device_deactivated", "device_id": target.id}
-
-
-@app.post("/api/v1/account/device/rename")
-def rename_device(
-    payload: RenameDeviceRequest,
-    current_device: UserDevice = Depends(get_verified_device),
-    db: Session = Depends(get_db),
-):
-    target = (
-        db.query(UserDevice)
-        .filter(
-            UserDevice.id == payload.device_id,
-            UserDevice.user_id == current_device.user_id,
-        )
-        .first()
-    )
-    if not target:
-        raise HTTPException(status_code=404, detail="Device not found")
-
-    target.device_name = payload.device_name
-    db.commit()
-    return {"status": "device_renamed", "device_id": target.id, "device_name": target.device_name}
-
-
-@app.post("/api/v1/account/devices/default/confirm")
-def confirm_default_device(
-    payload: DefaultDeviceRequest,
-    current_device: UserDevice = Depends(get_verified_device),
-    db: Session = Depends(get_db),
-):
-    if not current_device.is_default:
-        raise HTTPException(
-            status_code=403,
-            detail="Only the current default device can transfer default status",
-        )
-
-    target = (
-        db.query(UserDevice)
-        .filter(
-            UserDevice.id == payload.target_device_id,
-            UserDevice.user_id == current_device.user_id,
-        )
-        .first()
-    )
-    if not target or not target.is_active:
-        raise HTTPException(status_code=400, detail="Target device must exist and be active")
-
-    all_devices = db.query(UserDevice).filter(UserDevice.user_id == current_device.user_id).all()
-    for dev in all_devices:
-        dev.is_default = (dev.id == target.id)
-
-    db.commit()
-    return {"status": "default_device_changed", "new_default_device_id": target.id}
-
-
-@app.delete("/api/v1/account/device/delete/{device_id}")
-def delete_device(
-    device_id: int,
-    current_device: UserDevice = Depends(get_verified_device),
-    db: Session = Depends(get_db),
-):
-    if not current_device.is_default:
-        raise HTTPException(
-            status_code=403,
-            detail="Only the default device can delete other devices",
-        )
-    if device_id == current_device.id:
-        raise HTTPException(status_code=400, detail="Cannot delete the currently active device")
-
-    target = (
-        db.query(UserDevice)
-        .filter(
-            UserDevice.id == device_id,
-            UserDevice.user_id == current_device.user_id,
-        )
-        .first()
-    )
-    if not target:
-        raise HTTPException(status_code=404, detail="Device not found")
-
-    db.delete(target)
-    db.commit()
-    return {"status": "device_deleted", "deleted_id": device_id}
