@@ -4,353 +4,386 @@ DASHBOARD_HTML = """
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>لوحة إدارة الأجهزة المرتبطة</title>
+  <title>إدارة الأجهزة</title>
   <style>
-    :root {
-      --bg: #0f172a;
-      --card: #1e293b;
-      --border: #334155;
-      --text: #f8fafc;
-      --muted: #94a3b8;
-      --primary: #3b82f6;
-      --primary-hover: #2563eb;
-      --success: #10b981;
-      --warning: #f59e0b;
-      --danger: #ef4444;
-    }
-    * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, 'Segoe UI', Tahoma, sans-serif; }
     body {
-      margin: 0; padding: 20px; background: var(--bg); color: var(--text);
-      line-height: 1.6;
+      margin: 0;
+      background-color: #F3F4F6;
+      color: #1F2937;
     }
-    .container { max-width: 1100px; margin: 0 auto; }
-    header {
-      display: flex; justify-content: space-between; align-items: center;
-      flex-wrap: wrap; gap: 12px; margin-bottom: 24px;
-      padding-bottom: 16px; border-bottom: 1px solid var(--border);
+    /* الشريط العلوي المطابق للصورة */
+    .topbar {
+      background-color: #E5E7EB;
+      padding: 14px 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      position: sticky;
+      top: 0;
+      z-index: 10;
     }
-    h1 { margin: 0; font-size: 1.4rem; }
-    .badge {
-      padding: 4px 10px; border-radius: 999px; font-size: 0.78rem; font-weight: 600;
-      display: inline-block;
+    .topbar h1 {
+      margin: 0;
+      font-size: 18px;
+      font-weight: 700;
+      color: #374151;
     }
-    .badge-green { background: rgba(16, 185, 129, 0.15); color: #34d399; }
-    .badge-yellow { background: rgba(245, 158, 11, 0.15); color: #fbbf24; }
-    .badge-blue { background: rgba(59, 130, 246, 0.15); color: #60a5fa; }
-    .badge-red { background: rgba(239, 68, 68, 0.15); color: #f87171; }
-    .card {
-      background: var(--card); border: 1px solid var(--border);
-      border-radius: 12px; padding: 20px; margin-bottom: 20px;
+    .topbar-actions {
+      display: flex;
+      gap: 8px;
+      align-items: center;
     }
-    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
-    @media (max-width: 700px) { .grid-2 { grid-template-columns: 1fr; } }
-    label { display: block; font-size: 0.85rem; color: var(--muted); margin-bottom: 6px; }
+    .container {
+      max-width: 620px;
+      margin: 18px auto;
+      padding: 0 14px;
+    }
+    /* بطاقات تسجيل الدخول والـ OTP */
+    .auth-card {
+      background: #FFFFFF;
+      border-radius: 18px;
+      padding: 18px;
+      margin-bottom: 14px;
+      box-shadow: 0 3px 8px rgba(0,0,0,0.06);
+    }
+    .auth-card h3 {
+      margin: 0 0 12px 0;
+      font-size: 15px;
+      color: #374151;
+    }
     input {
-      width: 100%; padding: 10px 12px; border-radius: 8px;
-      border: 1px solid var(--border); background: #0f172a; color: var(--text);
-      margin-bottom: 12px; font-size: 0.95rem;
+      width: 100%;
+      padding: 10px 12px;
+      border: 1px solid #D1D5DB;
+      border-radius: 10px;
+      margin-bottom: 10px;
+      font-size: 14px;
+      background: #F9FAFB;
     }
-    button {
-      padding: 8px 13px; border: none; border-radius: 8px; cursor: pointer;
-      font-weight: 600; font-size: 0.85rem; transition: 0.2s;
+    .btn {
+      border: none;
+      border-radius: 8px;
+      padding: 8px 14px;
+      font-size: 13px;
+      font-weight: 700;
+      cursor: pointer;
     }
-    .btn-primary { background: var(--primary); color: white; }
-    .btn-primary:hover { background: var(--primary-hover); }
-    .btn-success { background: var(--success); color: #052e16; }
-    .btn-warning { background: var(--warning); color: #451a03; }
-    .btn-danger { background: var(--danger); color: white; }
-    .btn-outline { background: transparent; border: 1px solid var(--border); color: var(--text); }
-    .btn-sm { padding: 5px 9px; font-size: 0.78rem; }
+    .btn-teal { background: #00897B; color: #FFFFFF; }
+    .btn-gray { background: #6B7280; color: #FFFFFF; }
+    .btn-light { background: #E5E7EB; color: #374151; }
+
+    /* تصميم بطاقة الجهاز المطابق للصورة 100% */
+    .device-card {
+      background-color: #FFFFFF;
+      border-radius: 18px;
+      padding: 14px 16px;
+      margin-bottom: 14px;
+      box-shadow: 0 3px 8px rgba(0, 0, 0, 0.06);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .device-right {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      min-width: 0;
+      flex: 1;
+    }
+    .phone-circle {
+      width: 46px;
+      height: 46px;
+      min-width: 46px;
+      border-radius: 50%;
+      background-color: #00897B;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: #FFFFFF;
+    }
+    .device-info {
+      min-width: 0;
+      flex: 1;
+    }
+    .device-name {
+      font-size: 16px;
+      font-weight: 700;
+      color: #1F2937;
+      margin-bottom: 3px;
+    }
+    .device-uuid {
+      font-size: 11.5px;
+      font-family: monospace;
+      color: #6B7280;
+      direction: ltr;
+      text-align: right;
+      word-break: break-all;
+      cursor: pointer;
+    }
+    .device-uuid:hover {
+      color: #00897B;
+      text-decoration: underline;
+    }
+
+    /* الشارة الخضراء وأزرار التحكم على اليسار */
+    .badge-main {
+      background-color: #8BC34A;
+      color: #FFFFFF;
+      font-size: 12px;
+      font-weight: 700;
+      padding: 6px 12px;
+      border-radius: 6px;
+      white-space: nowrap;
+    }
+    .device-controls {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .btn-status {
+      color: #FFFFFF;
+      border: none;
+      border-radius: 6px;
+      padding: 5px 12px;
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .status-disable { background-color: #6B7280; }
+    .status-enable { background-color: #00897B; }
+    .icon-btn {
+      background: none;
+      border: none;
+      padding: 4px;
+      cursor: pointer;
+      color: #6B7280;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .icon-btn:hover { color: #1F2937; }
+
     .alert {
-      padding: 12px 16px; border-radius: 8px; margin-bottom: 16px; display: none;
-      font-size: 0.9rem;
+      background: #FEF3C7;
+      color: #92400E;
+      padding: 10px 14px;
+      border-radius: 10px;
+      font-size: 13px;
+      margin-bottom: 14px;
+      display: none;
+      text-align: center;
     }
-    .alert-info { background: rgba(59, 130, 246, 0.15); border: 1px solid #3b82f6; color: #93c5fd; }
-    .alert-err { background: rgba(239, 68, 68, 0.15); border: 1px solid #ef4444; color: #fca5a5; }
-    table { width: 100%; border-collapse: collapse; margin-top: 12px; }
-    th, td {
-      padding: 12px 10px; text-align: right; border-bottom: 1px solid var(--border);
-      font-size: 0.88rem; vertical-align: middle;
-    }
-    th { color: var(--muted); font-weight: 600; }
-    .actions { display: flex; flex-wrap: wrap; gap: 6px; }
-    .uuid-box {
-      display: inline-flex; align-items: center; gap: 6px;
-      background: #0f172a; border: 1px solid var(--border);
-      padding: 4px 8px; border-radius: 6px; direction: ltr;
-    }
-    .uuid-box code {
-      color: #38bdf8; font-size: 0.8rem; word-break: break-all; user-select: all;
-    }
-    .hidden { display: none; }
+    .hidden { display: none !important; }
   </style>
 </head>
 <body>
-<div class="container">
-  <header>
-    <div>
-      <h1>🛡️ لوحة التحكم في الأجهزة المرتبطة</h1>
-      <small style="color: var(--muted);">المعرّف الفريد لهذا المتصفح (UUID): <code id="currentUuidDisplay" style="color:#38bdf8;">...</code></small>
-    </div>
-    <div style="display:flex; gap:8px;">
-      <span id="devicesCountBadge" class="badge badge-blue">الأجهزة: 0</span>
-      <button class="btn-outline btn-sm" onclick="logout()">تسجيل الخروج</button>
-    </div>
-  </header>
 
-  <div id="alertBox" class="alert"></div>
+  <div class="topbar">
+    <button class="icon-btn" onclick="loadDevices()" title="تحديث">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+        <path d="M23 4v6h-6M1 20v-6h6"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/>
+      </svg>
+    </button>
+    <h1>إدارة الأجهزة</h1>
+    <button id="logoutBtn" class="btn btn-light hidden" onclick="logout()">خروج</button>
+  </div>
 
-  <!-- قسم المصادقة -->
-  <div id="authSection" class="grid-2">
-    <div class="card">
-      <h3 style="margin-top:0;">تسجيل الدخول أو إنشاء حساب</h3>
-      <label>رقم الهاتف</label>
-      <input type="text" id="phoneInput" placeholder="770000000" />
-      <label>كلمة المرور</label>
-      <input type="password" id="passInput" placeholder="••••••••" />
-      <label>اسم هذا الجهاز</label>
-      <input type="text" id="devNameInput" value="لوحة تحكم المتصفح" />
-      <div style="display:flex; gap:10px;">
-        <button class="btn-primary" onclick="authAction('login')">تسجيل الدخول</button>
-        <button class="btn-outline" onclick="authAction('registerV2')">حساب جديد</button>
+  <div class="container">
+    <div id="alertBox" class="alert"></div>
+
+    <!-- قسم تسجيل الدخول / تفعيل الجلسة -->
+    <div id="authSection">
+      <div class="auth-card">
+        <h3>تسجيل الدخول أو إنشاء حساب</h3>
+        <input type="text" id="phoneInput" placeholder="رقم الهاتف (مثال: 770000000)" />
+        <input type="password" id="passInput" placeholder="كلمة المرور" />
+        <input type="text" id="devNameInput" value="Xiaomi" placeholder="اسم الجهاز" />
+        <div style="display:flex; gap:8px;">
+          <button class="btn btn-teal" style="flex:1;" onclick="authAction('login')">دخول</button>
+          <button class="btn btn-gray" style="flex:1;" onclick="authAction('registerV2')">حساب جديد</button>
+        </div>
+      </div>
+
+      <div class="auth-card">
+        <h3>تأكيد الجهاز عبر رمز OTP</h3>
+        <input type="text" id="otpInput" placeholder="أدخل رمز التحقق (6 أرقام)" />
+        <button class="btn btn-teal" style="width:100%;" onclick="verifyOtp()">تفعيل الجهاز وعرض القائمة</button>
       </div>
     </div>
 
-    <div class="card">
-      <h3 style="margin-top:0;">التحقق من الجهاز عبر OTP</h3>
-      <p style="font-size:0.85rem; color:var(--muted);">
-        أدخل رمز التحقق لتفعيل هذا الجهاز وعرض جميع الأجهزة المرتبطة بحسابك:
-      </p>
-      <label>رمز التحقق (6 أرقام)</label>
-      <input type="text" id="otpInput" placeholder="123456" />
-      <button class="btn-success" onclick="verifyOtp()">تفعيل الجهاز</button>
-    </div>
+    <!-- قائمة الأجهزة المرتبطة (الاسم + المعرّف الفريد فقط) -->
+    <div id="devicesList"></div>
   </div>
-
-  <!-- قسم عرض الأجهزة المرتبطة ومعرفاتها الفريدة -->
-  <div id="devicesSection" class="card hidden">
-    <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
-      <h3 style="margin:0;">📱 أسماء الأجهزة المرتبطة ومعرّفاتها الفريدة (UUID)</h3>
-      <button class="btn-primary btn-sm" onclick="loadDevices()">🔄 تحديث القائمة</button>
-    </div>
-    <div style="overflow-x:auto;">
-      <table>
-        <thead>
-          <tr>
-            <th>#</th>
-            <th>اسم الجهاز</th>
-            <th>المعرّف الفريد (x-device-uuid)</th>
-            <th>الحالة</th>
-            <th>الصلاحية</th>
-            <th>الإجراءات</th>
-          </tr>
-        </thead>
-        <tbody id="devicesTableBody"></tbody>
-      </table>
-    </div>
-  </div>
-</div>
 
 <script>
   let deviceUuid = localStorage.getItem('x-device-uuid');
   if (!deviceUuid) {
-    deviceUuid = 'web-' + crypto.randomUUID();
+    deviceUuid = crypto.randomUUID();
     localStorage.setItem('x-device-uuid', deviceUuid);
   }
-  document.getElementById('currentUuidDisplay').textContent = deviceUuid;
 
-  function showAlert(msg, isError = false) {
+  function showMsg(text) {
     const box = document.getElementById('alertBox');
-    box.textContent = msg;
-    box.className = 'alert ' + (isError ? 'alert-err' : 'alert-info');
+    box.textContent = text;
     box.style.display = 'block';
+    setTimeout(() => { box.style.display = 'none'; }, 4000);
   }
 
-  function copyUuid(uuidText) {
-    navigator.clipboard.writeText(uuidText);
-    showAlert('تم نسخ المعرّف الفريد للجهاز: ' + uuidText);
+  function copyUuid(uuid) {
+    navigator.clipboard.writeText(uuid);
+    showMsg('تم نسخ المعرّف: ' + uuid);
   }
 
   function getHeaders() {
-    const headers = {
+    const h = {
       'Content-Type': 'application/json',
-      'x-device-uuid': deviceUuid,
-      'x-device-brand': 'WebBrowser',
-      'x-device-os': navigator.platform || 'Web',
-      'x-device-is-physical': 'true'
+      'x-device-uuid': deviceUuid
     };
     const token = localStorage.getItem('x-device-token');
-    if (token) headers['x-device-token'] = token;
-    return headers;
+    if (token) h['x-device-token'] = token;
+    return h;
   }
 
   async function authAction(endpoint) {
     const phone = document.getElementById('phoneInput').value.trim();
     const password = document.getElementById('passInput').value;
-    const device_name = document.getElementById('devNameInput').value.trim() || 'Web Dashboard';
-
-    if (!phone || !password) return showAlert('يرجى إدخال رقم الهاتف وكلمة المرور', true);
+    const device_name = document.getElementById('devNameInput').value.trim() || 'Device';
+    if (!phone || !password) return showMsg('أدخل رقم الهاتف وكلمة المرور');
     localStorage.setItem('last-phone', phone);
 
-    try {
-      const res = await fetch(`/api/v1/auth/${endpoint}`, {
-        method: 'POST',
-        headers: getHeaders(),
-        body: JSON.stringify({ phone, password, device_name })
-      });
-      const data = await res.json();
-      if (!res.ok) return showAlert(data.detail || 'حدث خطأ في العملية', true);
+    const res = await fetch(`/api/v1/auth/${endpoint}`, {
+      method: 'POST',
+      headers: getHeaders(),
+      body: JSON.stringify({ phone, password, device_name })
+    });
+    const data = await res.json();
+    if (!res.ok) return showMsg(data.detail || 'خطأ في البيانات');
 
-      if (data['x-device-token']) {
-        localStorage.setItem('x-device-token', data['x-device-token']);
-      }
-
-      if (data.status === 'authenticated') {
-        showAlert('تم تسجيل الدخول بنجاح!');
-        loadDevices();
-      } else {
-        const otpHint = data.debug_otp ? ` (رمز التجربة: ${data.debug_otp})` : '';
-        showAlert(`${data.message}${otpHint}`);
-        if (data.debug_otp) document.getElementById('otpInput').value = data.debug_otp;
-      }
-    } catch (e) {
-      showAlert('تعذر الاتصال بالخادم', true);
+    if (data['x-device-token']) localStorage.setItem('x-device-token', data['x-device-token']);
+    if (data.status === 'authenticated') {
+      loadDevices();
+    } else {
+      if (data.debug_otp) document.getElementById('otpInput').value = data.debug_otp;
+      showMsg('أدخل رمز OTP لتفعيل الجهاز');
     }
   }
 
   async function verifyOtp() {
     const phone = document.getElementById('phoneInput').value.trim() || localStorage.getItem('last-phone');
     const otp_code = document.getElementById('otpInput').value.trim();
-    if (!phone || !otp_code) return showAlert('أدخل رقم الهاتف ورمز OTP', true);
+    if (!phone || !otp_code) return showMsg('أدخل رمز التحقق');
 
-    try {
-      const res = await fetch('/api/v1/auth/verify-by-otp', {
-        method: 'POST',
-        headers: getHeaders(),
-        body: JSON.stringify({ phone, otp_code })
-      });
-      const data = await res.json();
-      if (!res.ok) return showAlert(data.detail || 'رمز التحقق غير صحيح', true);
+    const res = await fetch('/api/v1/auth/verify-by-otp', {
+      method: 'POST',
+      headers: getHeaders(),
+      body: JSON.stringify({ phone, otp_code })
+    });
+    const data = await res.json();
+    if (!res.ok) return showMsg(data.detail || 'رمز غير صحيح');
 
-      localStorage.setItem('x-device-token', data['x-device-token']);
-      showAlert('تم توثيق الجهاز وتفعيله بنجاح!');
-      loadDevices();
-    } catch (e) {
-      showAlert('تعذر الاتصال بالخادم', true);
-    }
+    localStorage.setItem('x-device-token', data['x-device-token']);
+    loadDevices();
   }
 
   async function loadDevices() {
     const token = localStorage.getItem('x-device-token');
     if (!token) return;
 
-    try {
-      const res = await fetch('/api/v1/account/devices', { headers: getHeaders() });
-      const data = await res.json();
-      if (!res.ok) {
-        document.getElementById('devicesSection').classList.add('hidden');
-        return;
-      }
-
-      document.getElementById('devicesSection').classList.remove('hidden');
-      document.getElementById('devicesCountBadge').textContent = `الأجهزة: ${data.devices.length}`;
-      const tbody = document.getElementById('devicesTableBody');
-      tbody.innerHTML = '';
-
-      data.devices.forEach((dev, index) => {
-        const statusBadge = dev.is_active
-          ? '<span class="badge badge-green">مفعّل</span>'
-          : '<span class="badge badge-red">موقوف</span>';
-        const roleBadge = dev.is_default
-          ? '<span class="badge badge-blue">افتراضي (رئيسي)</span>'
-          : '<span class="badge badge-yellow">فرعي</span>';
-        const currentTag = dev.is_current ? ' <span class="badge badge-green">هذا الجهاز</span>' : '';
-
-        const tr = document.createElement('tr');
-        tr.innerHTML = `
-          <td>${index + 1}</td>
-          <td>
-            <strong style="font-size:0.95rem;">${dev.device_name}</strong>${currentTag}<br>
-            <small style="color:var(--muted)">${dev.device_brand || 'جهاز'} • ${dev.device_os || ''}</small>
-          </td>
-          <td>
-            <div class="uuid-box">
-              <code>${dev.device_uuid}</code>
-              <button class="btn-outline btn-sm" onclick="copyUuid('${dev.device_uuid}')">نسخ</button>
-            </div>
-          </td>
-          <td>${statusBadge}</td>
-          <td>${roleBadge}</td>
-          <td class="actions">
-            ${!dev.is_active ? `<button class="btn-success btn-sm" onclick="deviceCmd('/api/v1/account/device/activate?device_id=${dev.id}')">تفعيل</button>` : ''}
-            ${dev.is_active && !dev.is_current ? `<button class="btn-warning btn-sm" onclick="deviceCmd('/api/v1/account/device/deactivate?device_id=${dev.id}')">إيقاف</button>` : ''}
-            ${dev.is_active && !dev.is_default ? `<button class="btn-primary btn-sm" onclick="setDefault(${dev.id})">افتراضي</button>` : ''}
-            <button class="btn-outline btn-sm" onclick="renameDevice(${dev.id}, '${dev.device_name}')">تسمية</button>
-            ${!dev.is_current ? `<button class="btn-danger btn-sm" onclick="deleteDevice(${dev.id})">حذف</button>` : ''}
-          </td>
-        `;
-        tbody.appendChild(tr);
-      });
-    } catch (e) {
-      showAlert('خطأ أثناء جلب قائمة الأجهزة', true);
-    }
-  }
-
-  async function deviceCmd(url) {
-    const res = await fetch(url, { method: 'POST', headers: getHeaders() });
+    const res = await fetch('/api/v1/account/devices', { headers: getHeaders() });
+    if (!res.ok) return;
     const data = await res.json();
-    if (!res.ok) return showAlert(data.detail || 'فشلت العملية', true);
-    showAlert('تم تنفيذ الإجراء بنجاح');
-    loadDevices();
-  }
 
-  async function setDefault(target_device_id) {
-    const res = await fetch('/api/v1/account/devices/default/confirm', {
-      method: 'POST',
-      headers: getHeaders(),
-      body: JSON.stringify({ target_device_id })
+    document.getElementById('authSection').classList.add('hidden');
+    document.getElementById('logoutBtn').classList.remove('hidden');
+
+    const list = document.getElementById('devicesList');
+    list.innerHTML = '';
+
+    data.devices.forEach(dev => {
+      const card = document.createElement('div');
+      card.className = 'device-card';
+
+      const rightControls = dev.is_default
+        ? `<span class="badge-main">الجهاز الرئيسي</span>`
+        : `<div class="device-controls">
+            <button class="btn-status ${dev.is_active ? 'status-disable' : 'status-enable'}"
+              onclick="toggleStatus(${dev.id}, ${dev.is_active})">
+              ${dev.is_active ? 'تعطيل' : 'تفعيل'}
+            </button>
+            <button class="icon-btn" title="حذف" onclick="deleteDev(${dev.id})">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor">
+                <path d="M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z"/>
+              </svg>
+            </button>
+            <button class="icon-btn" title="تعديل الاسم" onclick="renameDev(${dev.id}, '${dev.device_name}')">
+              <svg width="19" height="19" viewBox="0 0 24 24" fill="currentColor">
+                <path d="M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25zM20.71 7.04a1.003 1.003 0 0 0 0-1.42l-2.34-2.34a1.003 1.003 0 0 0-1.42 0l-1.83 1.83 3.75 3.75 1.84-1.82z"/>
+              </svg>
+            </button>
+          </div>`;
+
+      card.innerHTML = `
+        <div class="device-right">
+          <div class="phone-circle">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <rect x="6" y="2" width="12" height="20" rx="2" ry="2"></rect>
+              <line x1="12" y1="18" x2="12.01" y2="18"></line>
+            </svg>
+          </div>
+          <div class="device-info">
+            <div class="device-name">${dev.device_name}</div>
+            <div class="device-uuid" title="اضغط للنسخ" onclick="copyUuid('${dev.device_uuid}')">${dev.device_uuid}</div>
+          </div>
+        </div>
+        ${rightControls}
+      `;
+      list.appendChild(card);
     });
-    const data = await res.json();
-    if (!res.ok) return showAlert(data.detail || 'فشل تغيير الجهاز الافتراضي', true);
-    showAlert('تم تعيين الجهاز كافتراضي');
-    loadDevices();
   }
 
-  async function renameDevice(device_id, oldName) {
-    const newName = prompt('أدخل الاسم الجديد للجهاز:', oldName);
+  async function toggleStatus(id, isActive) {
+    const endpoint = isActive ? 'deactivate' : 'activate';
+    const res = await fetch(`/api/v1/account/device/${endpoint}?device_id=${id}`, {
+      method: 'POST',
+      headers: getHeaders()
+    });
+    if (res.ok) loadDevices();
+    else showMsg('فشل تغيير الحالة');
+  }
+
+  async function renameDev(id, oldName) {
+    const newName = prompt('أدخل اسم الجهاز الجديد:', oldName);
     if (!newName || newName.trim() === oldName) return;
     const res = await fetch('/api/v1/account/device/rename', {
       method: 'POST',
       headers: getHeaders(),
-      body: JSON.stringify({ device_id, device_name: newName.trim() })
+      body: JSON.stringify({ device_id: id, device_name: newName.trim() })
     });
-    if (res.ok) {
-      showAlert('تم تغيير اسم الجهاز');
-      loadDevices();
-    }
+    if (res.ok) loadDevices();
   }
 
-  async function deleteDevice(device_id) {
-    if (!confirm('هل أنت متأكد من حذف هذا الجهاز نهائياً؟')) return;
-    const res = await fetch(`/api/v1/account/device/delete/${device_id}`, {
+  async function deleteDev(id) {
+    if (!confirm('هل أنت متأكد من حذف هذا الجهاز؟')) return;
+    const res = await fetch(`/api/v1/account/device/delete/${id}`, {
       method: 'DELETE',
       headers: getHeaders()
     });
-    const data = await res.json();
-    if (!res.ok) return showAlert(data.detail || 'فشل حذف الجهاز', true);
-    showAlert('تم حذف الجهاز');
-    loadDevices();
+    if (res.ok) loadDevices();
   }
 
   function logout() {
     localStorage.removeItem('x-device-token');
-    document.getElementById('devicesSection').classList.add('hidden');
-    showAlert('تم تسجيل الخروج من الجلسة الحالية');
+    document.getElementById('devicesList').innerHTML = '';
+    document.getElementById('authSection').classList.remove('hidden');
+    document.getElementById('logoutBtn').classList.add('hidden');
   }
 
   window.onload = () => {
-    const savedPhone = localStorage.getItem('last-phone');
-    if (savedPhone) document.getElementById('phoneInput').value = savedPhone;
+    const saved = localStorage.getItem('last-phone');
+    if (saved) document.getElementById('phoneInput').value = saved;
     loadDevices();
   };
 </script>
