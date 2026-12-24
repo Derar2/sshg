@@ -1,36 +1,46 @@
 import os
 import hashlib
 import secrets
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
-from fastapi import FastAPI, Depends, Header, HTTPException, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import (
-    create_engine,
-    Column,
-    Integer,
-    String,
     Boolean,
+    Column,
     DateTime,
     ForeignKey,
+    Integer,
+    String,
     UniqueConstraint,
+    create_engine,
+    func,
 )
-from sqlalchemy.orm import declarative_base, sessionmaker, Session, relationship
+from sqlalchemy.orm import Session, declarative_base, relationship, sessionmaker
 
 # ==========================================
 # 1. إعداد قاعدة البيانات
 # ==========================================
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./devices_auth.db")
 if DATABASE_URL.startswith("postgres://"):
-    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
+    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql+psycopg://", 1)
+elif DATABASE_URL.startswith("postgresql://"):
+    DATABASE_URL = DATABASE_URL.replace("postgresql://", "postgresql+psycopg://", 1)
 
 connect_args = {"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {}
-engine = create_engine(DATABASE_URL, connect_args=connect_args)
+engine = create_engine(DATABASE_URL, connect_args=connect_args, pool_pre_ping=True)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
+
+# ضبط إرجاع debug_otp عبر متغير بيئة (اجعله "0" عند النشر الفعلي)
+DEBUG_OTP = os.getenv("DEBUG_OTP", "1") == "1"
+
+
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
 # ==========================================
@@ -41,10 +51,10 @@ class User(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     phone = Column(String(25), unique=True, index=True, nullable=False)
-    password_hash = Column(String(128), nullable=False)
+    password_hash = Column(String(256), nullable=False)
     otp_code = Column(String(10), nullable=True)
     otp_expires_at = Column(DateTime, nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=utcnow)
 
     devices = relationship("UserDevice", back_populates="user", cascade="all, delete-orphan")
 
@@ -63,7 +73,7 @@ class UserDevice(Base):
     is_active = Column(Boolean, default=False)
     is_default = Column(Boolean, default=False)
     last_login = Column(DateTime, nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=utcnow)
 
     user = relationship("User", back_populates="devices")
 
@@ -76,11 +86,11 @@ Base.metadata.create_all(bind=engine)
 
 
 # ==========================================
-# 3. تهيئة تطبيق FastAPI (المتغير app المطلوب لـ uvicorn)
+# 3. تهيئة تطبيق FastAPI
 # ==========================================
 app = FastAPI(
-    title="Device-Bound Authentication & Management API",
-    version="1.2.0",
+    title="Shilling Device Control & Auth API",
+    version="2.0.0",
 )
 
 app.add_middleware(
@@ -100,8 +110,25 @@ def get_db():
         db.close()
 
 
-def hash_value(raw: str) -> str:
+def hash_token(raw: str) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def hash_password(password: str) -> str:
+    salt = secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 100_000)
+    return f"pbkdf2${salt}${dk.hex()}"
+
+
+def verify_password(password: str, stored_hash: str) -> bool:
+    try:
+        algo, salt, hex_dk = stored_hash.split("$", 2)
+        if algo != "pbkdf2":
+            return False
+        dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 100_000)
+        return secrets.compare_digest(dk.hex(), hex_dk)
+    except ValueError:
+        return False
 
 
 def generate_otp() -> str:
@@ -150,7 +177,7 @@ def get_verified_device(
     x_device_token: str = Header(..., alias="x-device-token"),
     db: Session = Depends(get_db),
 ) -> UserDevice:
-    token_hashed = hash_value(x_device_token)
+    token_hashed = hash_token(x_device_token)
     device = (
         db.query(UserDevice)
         .filter(
@@ -177,19 +204,19 @@ DASHBOARD_HTML = """
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>إدارة الأجهزة</title>
+  <title>Shilling Device Control — إدارة الأجهزة</title>
   <style>
     * { box-sizing: border-box; font-family: system-ui, -apple-system, 'Segoe UI', Tahoma, sans-serif; }
     body { margin: 0; background-color: #F3F4F6; color: #1F2937; }
     .topbar {
       background-color: #E5E7EB; padding: 14px 20px;
       display: flex; align-items: center; justify-content: space-between;
-      position: sticky; top: 0; z-index: 10;
+      position: sticky; top: 0; z-index: 10; border-bottom: 1px solid #D1D5DB;
     }
     .topbar h1 { margin: 0; font-size: 18px; font-weight: 700; color: #374151; }
-    .container { max-width: 620px; margin: 18px auto; padding: 0 14px; }
+    .container { max-width: 680px; margin: 18px auto; padding: 0 14px 40px; }
     .auth-card {
-      background: #FFFFFF; border-radius: 18px; padding: 18px;
+      background: #FFFFFF; border-radius: 16px; padding: 18px;
       margin-bottom: 14px; box-shadow: 0 3px 8px rgba(0,0,0,0.06);
     }
     .auth-card h3 { margin: 0 0 12px 0; font-size: 15px; color: #374151; }
@@ -198,25 +225,37 @@ DASHBOARD_HTML = """
       border-radius: 10px; margin-bottom: 10px; font-size: 14px; background: #F9FAFB;
     }
     .btn {
-      border: none; border-radius: 8px; padding: 8px 14px;
+      border: none; border-radius: 8px; padding: 9px 14px;
       font-size: 13px; font-weight: 700; cursor: pointer;
     }
     .btn-teal { background: #00897B; color: #FFFFFF; }
     .btn-gray { background: #6B7280; color: #FFFFFF; }
     .btn-light { background: #E5E7EB; color: #374151; }
+    .stats {
+      display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-bottom: 14px;
+    }
+    .stat-card {
+      background: #FFFFFF; border-radius: 14px; padding: 12px;
+      text-align: center; box-shadow: 0 2px 6px rgba(0,0,0,0.05);
+    }
+    .stat-label { font-size: 12px; color: #6B7280; }
+    .stat-num { font-size: 22px; font-weight: 800; color: #00897B; margin-top: 4px; }
+    .toolbar { display: flex; gap: 8px; margin-bottom: 14px; }
+    .toolbar input { margin-bottom: 0; }
     .device-card {
-      background-color: #FFFFFF; border-radius: 18px; padding: 14px 16px;
-      margin-bottom: 14px; box-shadow: 0 3px 8px rgba(0, 0, 0, 0.06);
+      background-color: #FFFFFF; border-radius: 16px; padding: 14px 16px;
+      margin-bottom: 12px; box-shadow: 0 3px 8px rgba(0,0,0,0.06);
       display: flex; align-items: center; justify-content: space-between; gap: 12px;
     }
     .device-right { display: flex; align-items: center; gap: 12px; min-width: 0; flex: 1; }
     .phone-circle {
-      width: 46px; height: 46px; min-width: 46px; border-radius: 50%;
+      width: 44px; height: 44px; min-width: 44px; border-radius: 50%;
       background-color: #00897B; display: flex; align-items: center;
       justify-content: center; color: #FFFFFF;
     }
     .device-info { min-width: 0; flex: 1; }
-    .device-name { font-size: 16px; font-weight: 700; color: #1F2937; margin-bottom: 3px; }
+    .device-name { font-size: 15px; font-weight: 700; color: #1F2937; margin-bottom: 2px; }
+    .device-meta { font-size: 11px; color: #9CA3AF; margin-bottom: 3px; }
     .device-uuid {
       font-size: 11.5px; font-family: monospace; color: #6B7280;
       direction: ltr; text-align: right; word-break: break-all; cursor: pointer;
@@ -226,9 +265,9 @@ DASHBOARD_HTML = """
       background-color: #8BC34A; color: #FFFFFF; font-size: 12px;
       font-weight: 700; padding: 6px 12px; border-radius: 6px; white-space: nowrap;
     }
-    .device-controls { display: flex; align-items: center; gap: 12px; }
+    .device-controls { display: flex; align-items: center; gap: 8px; }
     .btn-status {
-      color: #FFFFFF; border: none; border-radius: 6px; padding: 5px 12px;
+      color: #FFFFFF; border: none; border-radius: 6px; padding: 5px 11px;
       font-size: 12px; font-weight: 700; cursor: pointer; white-space: nowrap;
     }
     .status-disable { background-color: #6B7280; }
@@ -237,6 +276,7 @@ DASHBOARD_HTML = """
       background: none; border: none; padding: 4px; cursor: pointer;
       color: #6B7280; display: flex; align-items: center; justify-content: center;
     }
+    .icon-btn:hover { color: #1F2937; }
     .alert {
       background: #FEF3C7; color: #92400E; padding: 10px 14px;
       border-radius: 10px; font-size: 13px; margin-bottom: 14px; display: none; text-align: center;
@@ -277,15 +317,53 @@ DASHBOARD_HTML = """
       </div>
     </div>
 
-    <div id="devicesList"></div>
+    <div id="dashboardSection" class="hidden">
+      <div class="stats">
+        <div class="stat-card">
+          <div class="stat-label">إجمالي الأجهزة</div>
+          <div class="stat-num" id="statTotal">0</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">الأجهزة النشطة</div>
+          <div class="stat-num" id="statActive">0</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">المعطلة</div>
+          <div class="stat-num" id="statInactive">0</div>
+        </div>
+      </div>
+
+      <div class="toolbar">
+        <input type="text" id="searchInput" placeholder="ابحث باسم الجهاز أو المعرّف..." oninput="loadDevices()" />
+        <button class="btn btn-teal" onclick="loadDevices()">بحث</button>
+      </div>
+
+      <div id="devicesList"></div>
+    </div>
   </div>
 
 <script>
-  let deviceUuid = localStorage.getItem('x-device-uuid');
-  if (!deviceUuid) {
-    deviceUuid = crypto.randomUUID();
-    localStorage.setItem('x-device-uuid', deviceUuid);
+  const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  }[c]));
+
+  function getOrCreateUuid() {
+    let id = localStorage.getItem('x-device-uuid');
+    if (!id) {
+      if (window.crypto && typeof crypto.randomUUID === 'function') {
+        id = crypto.randomUUID();
+      } else {
+        id = 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => {
+          const r = Math.random() * 16 | 0;
+          return (c === 'x' ? r : (r & 0x3 | 0x8)).toString(16);
+        });
+      }
+      localStorage.setItem('x-device-uuid', id);
+    }
+    return id;
   }
+
+  const deviceUuid = getOrCreateUuid();
 
   function showMsg(text) {
     const box = document.getElementById('alertBox');
@@ -295,7 +373,9 @@ DASHBOARD_HTML = """
   }
 
   function copyUuid(uuid) {
-    navigator.clipboard.writeText(uuid);
+    if (navigator.clipboard) {
+      navigator.clipboard.writeText(uuid);
+    }
     showMsg('تم نسخ المعرّف: ' + uuid);
   }
 
@@ -351,15 +431,27 @@ DASHBOARD_HTML = """
     const token = localStorage.getItem('x-device-token');
     if (!token) return;
 
-    const res = await fetch('/api/v1/account/devices', { headers: getHeaders() });
+    const q = (document.getElementById('searchInput')?.value || '').trim();
+    const url = '/api/v1/account/devices' + (q ? '?q=' + encodeURIComponent(q) : '');
+    const res = await fetch(url, { headers: getHeaders() });
     if (!res.ok) return;
     const data = await res.json();
 
     document.getElementById('authSection').classList.add('hidden');
+    document.getElementById('dashboardSection').classList.remove('hidden');
     document.getElementById('logoutBtn').classList.remove('hidden');
+
+    document.getElementById('statTotal').textContent = data.stats.total;
+    document.getElementById('statActive').textContent = data.stats.active;
+    document.getElementById('statInactive').textContent = data.stats.inactive;
 
     const list = document.getElementById('devicesList');
     list.innerHTML = '';
+
+    if (!data.devices.length) {
+      list.innerHTML = '<div class="auth-card" style="text-align:center;color:#6B7280;">لا توجد أجهزة مطابقة</div>';
+      return;
+    }
 
     data.devices.forEach(dev => {
       const card = document.createElement('div');
@@ -377,24 +469,28 @@ DASHBOARD_HTML = """
                 <path d="M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z"/>
               </svg>
             </button>
-            <button class="icon-btn" title="تعديل الاسم" onclick="renameDev(${dev.id}, '${dev.device_name}')">
+            <button class="icon-btn" title="تعديل الاسم" data-id="${dev.id}" data-name="${esc(dev.device_name)}"
+              onclick="renameDev(this.dataset.id, this.dataset.name)">
               <svg width="19" height="19" viewBox="0 0 24 24" fill="currentColor">
                 <path d="M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25zM20.71 7.04a1.003 1.003 0 0 0 0-1.42l-2.34-2.34a1.003 1.003 0 0 0-1.42 0l-1.83 1.83 3.75 3.75 1.84-1.82z"/>
               </svg>
             </button>
           </div>`;
 
+      const lastSeen = dev.last_login ? `آخر دخول: ${dev.last_login.replace('T', ' ').slice(0, 16)}` : 'لم يُسجّل دخول بعد';
+
       card.innerHTML = `
         <div class="device-right">
           <div class="phone-circle">
-            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <rect x="6" y="2" width="12" height="20" rx="2" ry="2"></rect>
               <line x1="12" y1="18" x2="12.01" y2="18"></line>
             </svg>
           </div>
           <div class="device-info">
-            <div class="device-name">${dev.device_name}</div>
-            <div class="device-uuid" title="اضغط للنسخ" onclick="copyUuid('${dev.device_uuid}')">${dev.device_uuid}</div>
+            <div class="device-name">${esc(dev.device_name)}</div>
+            <div class="device-meta">${esc(lastSeen)}</div>
+            <div class="device-uuid" title="اضغط للنسخ" data-uuid="${esc(dev.device_uuid)}" onclick="copyUuid(this.dataset.uuid)">${esc(dev.device_uuid)}</div>
           </div>
         </div>
         ${rightControls}
@@ -410,7 +506,10 @@ DASHBOARD_HTML = """
       headers: getHeaders()
     });
     if (res.ok) loadDevices();
-    else showMsg('فشل تغيير الحالة');
+    else {
+      const err = await res.json().catch(() => ({}));
+      showMsg(err.detail || 'فشل تغيير الحالة');
+    }
   }
 
   async function renameDev(id, oldName) {
@@ -419,7 +518,7 @@ DASHBOARD_HTML = """
     const res = await fetch('/api/v1/account/device/rename', {
       method: 'POST',
       headers: getHeaders(),
-      body: JSON.stringify({ device_id: id, device_name: newName.trim() })
+      body: JSON.stringify({ device_id: Number(id), device_name: newName.trim() })
     });
     if (res.ok) loadDevices();
   }
@@ -431,11 +530,16 @@ DASHBOARD_HTML = """
       headers: getHeaders()
     });
     if (res.ok) loadDevices();
+    else {
+      const err = await res.json().catch(() => ({}));
+      showMsg(err.detail || 'تعذر حذف الجهاز');
+    }
   }
 
   function logout() {
     localStorage.removeItem('x-device-token');
     document.getElementById('devicesList').innerHTML = '';
+    document.getElementById('dashboardSection').classList.add('hidden');
     document.getElementById('authSection').classList.remove('hidden');
     document.getElementById('logoutBtn').classList.add('hidden');
   }
@@ -453,7 +557,12 @@ DASHBOARD_HTML = """
 
 @app.get("/")
 def root():
-    return {"status": "online", "dashboard": "/dashboard", "docs": "/docs"}
+    return {"status": "online", "dashboard": "/dashboard", "docs": "/docs", "health": "/health"}
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok"}
 
 
 @app.get("/dashboard", response_class=HTMLResponse)
@@ -473,16 +582,16 @@ def register_v2(
     x_device_is_physical: Optional[bool] = Header(True, alias="x-device-is-physical"),
     db: Session = Depends(get_db),
 ):
-    existing = db.query(User).filter(User.phone == payload.phone).first()
+    existing = db.query(User).filter(User.phone == payload.phone.strip()).first()
     if existing:
         raise HTTPException(status_code=400, detail="Phone number already registered")
 
     otp = generate_otp()
     new_user = User(
-        phone=payload.phone,
-        password_hash=hash_value(payload.password),
+        phone=payload.phone.strip(),
+        password_hash=hash_password(payload.password),
         otp_code=otp,
-        otp_expires_at=datetime.utcnow() + timedelta(minutes=5),
+        otp_expires_at=utcnow() + timedelta(minutes=5),
     )
     db.add(new_user)
     db.flush()
@@ -491,8 +600,8 @@ def register_v2(
     first_device = UserDevice(
         user_id=new_user.id,
         device_uuid=x_device_uuid,
-        device_token_hash=hash_value(raw_token),
-        device_name=payload.device_name,
+        device_token_hash=hash_token(raw_token),
+        device_name=payload.device_name.strip() or "Unknown Device",
         device_brand=x_device_brand,
         device_os=x_device_os,
         is_physical=bool(x_device_is_physical),
@@ -502,12 +611,14 @@ def register_v2(
     db.add(first_device)
     db.commit()
 
-    return {
+    resp = {
         "status": "otp_required",
         "message": "Account created. Please verify your device via OTP.",
         "x-device-token": raw_token,
-        "debug_otp": otp,
     }
+    if DEBUG_OTP:
+        resp["debug_otp"] = otp
+    return resp
 
 
 @app.post("/api/v1/auth/login")
@@ -519,24 +630,21 @@ def login(
     x_device_is_physical: Optional[bool] = Header(True, alias="x-device-is-physical"),
     db: Session = Depends(get_db),
 ):
-    user = db.query(User).filter(User.phone == payload.phone).first()
-    if not user or user.password_hash != hash_value(payload.password):
+    user = db.query(User).filter(User.phone == payload.phone.strip()).first()
+    if not user or not verify_password(payload.password, user.password_hash):
         raise HTTPException(status_code=401, detail="Invalid phone or password")
 
     device = (
         db.query(UserDevice)
-        .filter(
-            UserDevice.user_id == user.id,
-            UserDevice.device_uuid == x_device_uuid,
-        )
+        .filter(UserDevice.user_id == user.id, UserDevice.device_uuid == x_device_uuid)
         .first()
     )
 
     new_token = secrets.token_urlsafe(32)
 
     if device and device.is_active:
-        device.device_token_hash = hash_value(new_token)
-        device.last_login = datetime.utcnow()
+        device.device_token_hash = hash_token(new_token)
+        device.last_login = utcnow()
         db.commit()
         return {
             "status": "authenticated",
@@ -547,14 +655,14 @@ def login(
 
     otp = generate_otp()
     user.otp_code = otp
-    user.otp_expires_at = datetime.utcnow() + timedelta(minutes=5)
+    user.otp_expires_at = utcnow() + timedelta(minutes=5)
 
     if not device:
         device = UserDevice(
             user_id=user.id,
             device_uuid=x_device_uuid,
-            device_token_hash=hash_value(new_token),
-            device_name=payload.device_name,
+            device_token_hash=hash_token(new_token),
+            device_name=payload.device_name.strip() or "Unknown Device",
             device_brand=x_device_brand,
             device_os=x_device_os,
             is_physical=bool(x_device_is_physical),
@@ -563,15 +671,17 @@ def login(
         )
         db.add(device)
     else:
-        device.device_token_hash = hash_value(new_token)
+        device.device_token_hash = hash_token(new_token)
 
     db.commit()
-    return {
+    resp = {
         "status": "verify_device_required",
         "message": "New or unverified device detected. Verify with OTP.",
         "x-device-token": new_token,
-        "debug_otp": otp,
     }
+    if DEBUG_OTP:
+        resp["debug_otp"] = otp
+    return resp
 
 
 @app.post("/api/v1/auth/verify-by-otp")
@@ -580,22 +690,19 @@ def verify_by_otp(
     x_device_uuid: str = Header(..., alias="x-device-uuid"),
     db: Session = Depends(get_db),
 ):
-    user = db.query(User).filter(User.phone == payload.phone).first()
+    user = db.query(User).filter(User.phone == payload.phone.strip()).first()
     if not user or not user.otp_code:
         raise HTTPException(status_code=400, detail="No pending OTP verification")
 
-    if user.otp_expires_at and datetime.utcnow() > user.otp_expires_at:
+    if user.otp_expires_at and utcnow() > user.otp_expires_at:
         raise HTTPException(status_code=400, detail="OTP code has expired")
 
-    if user.otp_code != payload.otp_code:
+    if not secrets.compare_digest(user.otp_code, payload.otp_code.strip()):
         raise HTTPException(status_code=400, detail="Invalid OTP code")
 
     device = (
         db.query(UserDevice)
-        .filter(
-            UserDevice.user_id == user.id,
-            UserDevice.device_uuid == x_device_uuid,
-        )
+        .filter(UserDevice.user_id == user.id, UserDevice.device_uuid == x_device_uuid)
         .first()
     )
     if not device:
@@ -603,8 +710,8 @@ def verify_by_otp(
 
     verified_token = secrets.token_urlsafe(32)
     device.is_active = True
-    device.device_token_hash = hash_value(verified_token)
-    device.last_login = datetime.utcnow()
+    device.device_token_hash = hash_token(verified_token)
+    device.last_login = utcnow()
     user.otp_code = None
     user.otp_expires_at = None
 
@@ -623,17 +730,14 @@ def change_password(
     db: Session = Depends(get_db),
 ):
     user = db.query(User).filter(User.id == current_device.user_id).first()
-    if not user or user.password_hash != hash_value(payload.old_password):
+    if not user or not verify_password(payload.old_password, user.password_hash):
         raise HTTPException(status_code=400, detail="Incorrect old password")
 
-    user.password_hash = hash_value(payload.new_password)
+    user.password_hash = hash_password(payload.new_password)
 
     other_devices = (
         db.query(UserDevice)
-        .filter(
-            UserDevice.user_id == user.id,
-            UserDevice.id != current_device.id,
-        )
+        .filter(UserDevice.user_id == user.id, UserDevice.id != current_device.id)
         .all()
     )
     for dev in other_devices:
@@ -647,20 +751,32 @@ def change_password(
 
 
 # ==========================================
-# 8. مسارات إدارة الأجهزة (/api/v1/account/devices/...)
+# 8. مسارات إدارة الأجهزة (/api/v1/account/...)
 # ==========================================
 @app.get("/api/v1/account/devices")
 def list_devices(
+    q: Optional[str] = Query(default=None, max_length=120),
     current_device: UserDevice = Depends(get_verified_device),
     db: Session = Depends(get_db),
 ):
-    devices = (
-        db.query(UserDevice)
-        .filter(UserDevice.user_id == current_device.user_id)
-        .order_by(UserDevice.is_default.desc(), UserDevice.id.asc())
-        .all()
-    )
+    base_q = db.query(UserDevice).filter(UserDevice.user_id == current_device.user_id)
+
+    total = base_q.count()
+    active = base_q.filter(UserDevice.is_active.is_(True)).count()
+    inactive = total - active
+
+    if q:
+        term = f"%{q.strip()}%"
+        base_q = base_q.filter(
+            (UserDevice.device_name.ilike(term))
+            | (UserDevice.device_uuid.ilike(term))
+            | (UserDevice.device_brand.ilike(term))
+        )
+
+    devices = base_q.order_by(UserDevice.is_default.desc(), UserDevice.id.asc()).all()
+
     return {
+        "stats": {"total": total, "active": active, "inactive": inactive},
         "devices": [
             {
                 "id": d.id,
@@ -675,7 +791,7 @@ def list_devices(
                 "last_login": d.last_login.isoformat() if d.last_login else None,
             }
             for d in devices
-        ]
+        ],
     }
 
 
@@ -693,10 +809,7 @@ def activate_device(
 
     target = (
         db.query(UserDevice)
-        .filter(
-            UserDevice.id == device_id,
-            UserDevice.user_id == current_device.user_id,
-        )
+        .filter(UserDevice.id == device_id, UserDevice.user_id == current_device.user_id)
         .first()
     )
     if not target:
@@ -723,10 +836,7 @@ def deactivate_device(
 
     target = (
         db.query(UserDevice)
-        .filter(
-            UserDevice.id == device_id,
-            UserDevice.user_id == current_device.user_id,
-        )
+        .filter(UserDevice.id == device_id, UserDevice.user_id == current_device.user_id)
         .first()
     )
     if not target:
@@ -745,16 +855,13 @@ def rename_device(
 ):
     target = (
         db.query(UserDevice)
-        .filter(
-            UserDevice.id == payload.device_id,
-            UserDevice.user_id == current_device.user_id,
-        )
+        .filter(UserDevice.id == payload.device_id, UserDevice.user_id == current_device.user_id)
         .first()
     )
     if not target:
         raise HTTPException(status_code=404, detail="Device not found")
 
-    target.device_name = payload.device_name
+    target.device_name = payload.device_name.strip()
     db.commit()
     return {"status": "device_renamed", "device_id": target.id, "device_name": target.device_name}
 
@@ -773,10 +880,7 @@ def confirm_default_device(
 
     target = (
         db.query(UserDevice)
-        .filter(
-            UserDevice.id == payload.target_device_id,
-            UserDevice.user_id == current_device.user_id,
-        )
+        .filter(UserDevice.id == payload.target_device_id, UserDevice.user_id == current_device.user_id)
         .first()
     )
     if not target or not target.is_active:
@@ -784,7 +888,7 @@ def confirm_default_device(
 
     all_devices = db.query(UserDevice).filter(UserDevice.user_id == current_device.user_id).all()
     for dev in all_devices:
-        dev.is_default = (dev.id == target.id)
+        dev.is_default = dev.id == target.id
 
     db.commit()
     return {"status": "default_device_changed", "new_default_device_id": target.id}
@@ -806,10 +910,7 @@ def delete_device(
 
     target = (
         db.query(UserDevice)
-        .filter(
-            UserDevice.id == device_id,
-            UserDevice.user_id == current_device.user_id,
-        )
+        .filter(UserDevice.id == device_id, UserDevice.user_id == current_device.user_id)
         .first()
     )
     if not target:
